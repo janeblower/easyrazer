@@ -101,12 +101,16 @@
     "driver": "Virtual keyboard",
     "driverReady": "Ready",
     "driverMissing": "Not installed",
-    "driverOutdated": "Needs hidshim 0.5",
+    "driverOutdated": "Needs hidshim {version}",
+    "driverManual": "hidshim was installed by hand: remove it and install it from here",
+    "driverStuck": "Did not start; a restart may be needed",
     "install": "Install keyboard",
     "why": {
-      "notInstalled": "The virtual keyboard is not installed. Install hidshim in the driver block below.",
-      "outdated": "Update hidshim to 0.5 to enable the virtual keyboard.",
-      "needsAdmin": "Run EasyRazer as administrator: until the service arrives, the driver works only in an elevated process.",
+      "checking": "Checking the driver…",
+      "noDriver": "Install hidshim to type through the driver.",
+      "noKeyboard": "The virtual keyboard is not installed. Install it in the driver block below.",
+      "outdated": "Update hidshim to {version} to enable the virtual keyboard.",
+      "needsAdmin": "Run EasyRazer as administrator to type through the driver.",
       "error": "The driver failed. Trying again in {seconds} s.",
       "starting": "Connecting to the driver…"
     }

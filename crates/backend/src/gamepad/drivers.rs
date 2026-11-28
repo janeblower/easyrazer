@@ -56,14 +56,23 @@ fn pick(releases: &[Release]) -> Option<String> {
 pub use super::DriverStatus as Status;
 use super::KeyboardDriver;
 
-fn keyboard_driver(ready: bool, installed: bool, version: Option<Version>) -> KeyboardDriver {
-    if ready {
+fn keyboard_driver(built: bool, ready: bool, installed: bool, version: Option<Version>) -> KeyboardDriver {
+    if !built {
+        KeyboardDriver::Unavailable
+    } else if ready {
         KeyboardDriver::Ready
+    } else if installed && version.is_none() {
+        KeyboardDriver::Manual
     } else if installed && version.is_some_and(|v| v < KEYBOARD) {
         KeyboardDriver::Outdated
     } else {
         KeyboardDriver::Missing
     }
+}
+
+/// The hidshim minor this build speaks to, as `0.5`.
+pub fn pinned() -> String {
+    format!("{}.{}", PINNED[0], PINNED[1])
 }
 
 fn parse_version(text: &str) -> Option<Version> {
@@ -143,10 +152,10 @@ pub fn status() -> Result<Status, String> {
     let installed = hidshim::status().map_err(|e| e.to_string())? != hidshim::Status::NotInstalled;
     let program = program();
     let version = program.as_ref().and_then(|(_, v)| *v);
-    let keyboard = cfg!(feature = "keyboard") && matches!(hidshim::Keyboard::status(), Ok(hidshim::Status::Ready));
+    let ready = cfg!(feature = "keyboard") && matches!(hidshim::Keyboard::status(), Ok(hidshim::Status::Ready));
     Ok(Status {
         installed,
-        keyboard: keyboard_driver(keyboard, installed, version),
+        keyboard: keyboard_driver(cfg!(feature = "keyboard"), ready, installed, version),
         // A hand-installed driver has no program to compare; the pad checks its protocol on open.
         ready: installed && version.is_none_or(supported),
         version: version.map(|v| v.map(|part| part.to_string()).join(".")),
@@ -374,11 +383,21 @@ mod tests {
 
     #[test]
     fn the_keyboard_is_missing_or_outdated_by_the_installed_hidshim() {
-        assert_eq!(keyboard_driver(true, true, Some([0, 5, 0])), KeyboardDriver::Ready);
-        assert_eq!(keyboard_driver(false, true, Some([0, 4, 3])), KeyboardDriver::Outdated);
-        assert_eq!(keyboard_driver(false, true, Some([0, 5, 1])), KeyboardDriver::Missing);
-        assert_eq!(keyboard_driver(false, true, None), KeyboardDriver::Missing);
-        assert_eq!(keyboard_driver(false, false, None), KeyboardDriver::Missing);
+        assert_eq!(keyboard_driver(true, true, true, Some([0, 5, 0])), KeyboardDriver::Ready);
+        assert_eq!(keyboard_driver(true, false, true, Some([0, 4, 3])), KeyboardDriver::Outdated);
+        assert_eq!(keyboard_driver(true, false, true, Some([0, 5, 1])), KeyboardDriver::Missing);
+        assert_eq!(keyboard_driver(true, false, false, None), KeyboardDriver::Missing);
+    }
+
+    #[test]
+    fn a_hand_installed_hidshim_cannot_be_updated_here() {
+        assert_eq!(keyboard_driver(true, false, true, None), KeyboardDriver::Manual);
+        assert_eq!(keyboard_driver(true, true, true, None), KeyboardDriver::Ready);
+    }
+
+    #[test]
+    fn a_build_without_the_keyboard_says_nothing_of_it() {
+        assert_eq!(keyboard_driver(false, true, true, Some([0, 5, 0])), KeyboardDriver::Unavailable);
     }
 
     #[test]

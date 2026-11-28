@@ -28,10 +28,14 @@ pub const AVAILABLE: bool = cfg!(feature = "gamepad");
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum KeyboardDriver {
     Ready,
-    /// Not there, and an installed hidshim of this version would have it.
+    /// Not there, though an installed hidshim of this version would have it.
     Missing,
     /// The installed hidshim predates the keyboard; updating brings it.
     Outdated,
+    /// hidshim was installed by hand: there is no program to reinstall it with.
+    Manual,
+    /// This build does not type through it.
+    Unavailable,
 }
 
 /// What the window shows about the hidshim driver.
