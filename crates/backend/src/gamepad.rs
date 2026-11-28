@@ -24,6 +24,20 @@ pub use absent::{Runtime, driver_helper, drivers};
 /// This build drives a virtual gamepad.
 pub const AVAILABLE: bool = cfg!(feature = "gamepad");
 
+/// The virtual keyboard among hidshim's packages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum KeyboardDriver {
+    Ready,
+    /// Not there, though an installed hidshim of this version would have it.
+    Missing,
+    /// The installed hidshim predates the keyboard; updating brings it.
+    Outdated,
+    /// hidshim was installed by hand: there is no program to reinstall it with.
+    Manual,
+    /// This build does not type through it.
+    Unavailable,
+}
+
 /// What the window shows about the hidshim driver.
 #[derive(Clone, Debug, Serialize)]
 pub struct DriverStatus {
@@ -35,6 +49,7 @@ pub struct DriverStatus {
     pub legacy: bool,
     /// Whether hidshim brings its pads back on boot; none when the installed one cannot.
     pub boot: Option<bool>,
+    pub keyboard: KeyboardDriver,
 }
 
 pub const CONTROLS: [&str; 24] = [

@@ -10,6 +10,7 @@ mod gamepad;
 mod icons;
 mod instance;
 mod jobs;
+mod keypath;
 mod keys;
 mod lighting;
 mod session;

@@ -8,6 +8,10 @@ pub mod drivers {
     pub use super::super::DriverStatus as Status;
     use super::MISSING;
 
+    pub fn pinned() -> String {
+        String::new()
+    }
+
     pub fn status() -> Result<Status, String> {
         Err(MISSING.into())
     }

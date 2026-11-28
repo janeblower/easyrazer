@@ -125,6 +125,7 @@ impl EngineHandle {
         let engine = Arc::new(Mutex::new(Engine::new(cfg)));
         let stop = Arc::new(AtomicBool::new(false));
         let out = Arc::new(Out::default());
+        hidout::register(&out, &sink);
         let spawn = |dev: HidDevice, feed: Feed| {
             let (engine, stop, sink, gamepad, out) = (engine.clone(), stop.clone(), sink.clone(), gamepad.clone(), out.clone());
             std::thread::spawn(move || {
@@ -435,10 +436,16 @@ fn media_input(m: Media, inputs: &mut Vec<INPUT>) {
     }
 }
 
+/// A media key from outside the engine: through the driver while it types, so it follows the
+/// keys before it.
 pub(crate) fn send_media(m: Media) {
-    let mut inputs = Vec::new();
-    media_input(m, &mut inputs);
-    send(&inputs);
+    let out = [Output::Media(m)];
+    let engines = hidout::running();
+    match hidout::active_of(&engines) {
+        // Under the engine's lock, so a fallback to `SendInput` cannot interleave with its keys.
+        Some((o, sink)) => emit(&out, sink, &mut o.lock(), None),
+        None => send_input(&out),
+    }
 }
 
 pub fn sleep() {

@@ -37,6 +37,10 @@ pub struct GamepadState {
     /// A newer patch of the installed hidshim, from the update check.
     pub driver_update: Option<String>,
     pub install_error: Option<String>,
+    /// An install or update just ended: the next status says whether the keyboard came up.
+    verify_keyboard: bool,
+    /// The keyboard stayed missing after an install; installing again would not change that.
+    pub keyboard_stuck: bool,
     pub boot_changing: bool,
     /// The control waiting for a key press, and the depth it was armed with.
     pub capture: Option<&'static str>,
@@ -120,7 +124,12 @@ pub fn poll(app: &mut App) {
 
 pub fn check_driver(app: &mut App) {
     app.jobs.run(|_| api::gamepad_driver(), |app, r| match r {
-        Ok(s) => app.gamepad.driver = Some(s),
+        Ok(s) => {
+            if std::mem::take(&mut app.gamepad.verify_keyboard) {
+                app.gamepad.keyboard_stuck = crate::keypath::stuck_after_change(s.keyboard, s.installed);
+            }
+            app.gamepad.driver = Some(s);
+        }
         Err(e) => {
             app.gamepad.driver = None;
             app.gamepad.install_error.get_or_insert(e);
@@ -142,15 +151,19 @@ pub fn change_driver(app: &mut App, op: DriverOp, replace: bool) {
     }
     app.gamepad.driver_op = Some(op);
     app.gamepad.install_error = None;
+    app.gamepad.keyboard_stuck = false;
     app.jobs.run(
         move |b| match op {
             DriverOp::Install => api::install_gamepad_driver(replace),
             DriverOp::Update => b.update_gamepad_driver(),
             DriverOp::Uninstall => api::uninstall_gamepad_driver(),
         },
-        |app, r| {
+        move |app, r| {
             match r {
-                Ok(()) => app.gamepad.driver_update = None,
+                Ok(()) => {
+                    app.gamepad.driver_update = None;
+                    app.gamepad.verify_keyboard = op != DriverOp::Uninstall;
+                }
                 Err(e) => app.gamepad.install_error = Some(e),
             }
             app.gamepad.driver_op = None;
