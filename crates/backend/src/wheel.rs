@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -63,6 +64,9 @@ static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(Mutex::default);
 static THREAD: Mutex<Option<(u32, JoinHandle<()>)>> = Mutex::new(None);
 /// Off: the hook and Raw Input stay uninstalled, so Windows does not call us for every mouse event.
 static ENABLED: AtomicBool = AtomicBool::new(true);
+/// The hook only queues volume keys here: waiting for the keyboard's lock in it would run it
+/// past the time Windows allows a hook, and Windows then removes it.
+static VOLUME: Mutex<Option<Sender<Media>>> = Mutex::new(None);
 
 fn registry() -> MutexGuard<'static, Registry> {
     REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
@@ -92,7 +96,12 @@ fn sync(thread: &mut Option<(u32, JoinHandle<()>)>) {
             // posted before `run_wheel` gets there fails and the join in `sync` would never return.
             let _ = tx.send(sys::start_message_queue());
             let _boost = sys::ThreadBoost::apply();
+            let (volume, queue) = std::sync::mpsc::channel();
+            let sender = std::thread::spawn(move || queue.iter().for_each(engine::send_media));
+            *VOLUME.lock().unwrap_or_else(|e| e.into_inner()) = Some(volume);
             sys::run_wheel(WheelEvents { notch: record, turn });
+            *VOLUME.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let _ = sender.join();
         });
         *thread = Some((rx.recv().unwrap_or(0), join));
     } else if !want && let Some((tid, join)) = thread.take() {
@@ -159,8 +168,10 @@ fn turn(delta: i16) -> bool {
         return false;
     }
     let media = if delta > 0 { Media::VolumeUp } else { Media::VolumeDown };
-    for _ in 0..(delta.unsigned_abs() / WHEEL_DELTA as u16).max(1) {
-        engine::send_media(media);
+    if let Some(volume) = VOLUME.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        for _ in 0..(delta.unsigned_abs() / WHEEL_DELTA as u16).max(1) {
+            let _ = volume.send(media);
+        }
     }
     true
 }

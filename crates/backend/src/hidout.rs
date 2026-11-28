@@ -11,6 +11,8 @@ use razer_core::binding::Mouse;
 use razer_core::keymap;
 use razer_core::rapid::Output;
 
+use crate::engine::Sink;
+
 const MODIFIERS: RangeInclusive<u8> = 0xE0..=0xE7;
 const KEYS: RangeInclusive<u8> = 0x04..=0xE7;
 /// How long a full ring may stay full before the driver counts as stuck: it drains at the rate
@@ -381,6 +383,8 @@ static CLAIM: Mutex<Claim> = Mutex::new(Claim::new());
 /// Why keys go out through `SendInput`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
+    /// The first status check has not answered yet.
+    Checking,
     NotInstalled,
     /// The driver is there, but only an elevated process may claim it.
     NeedsAdmin,
@@ -397,11 +401,13 @@ pub enum Path {
     SendInput(Why),
 }
 
-fn path(active: bool, ready: bool, elevated: bool, claim: &Claim, now: Instant) -> Path {
+fn path(active: bool, ready: Option<bool>, elevated: bool, claim: &Claim, now: Instant) -> Path {
     if active {
         return Path::Driver;
     }
-    Path::SendInput(if !ready {
+    Path::SendInput(if ready.is_none() {
+        Why::Checking
+    } else if ready == Some(false) {
         Why::NotInstalled
     } else if !elevated {
         Why::NeedsAdmin
@@ -412,17 +418,23 @@ fn path(active: bool, ready: bool, elevated: bool, claim: &Claim, now: Instant) 
     })
 }
 
-static ENGINES: Mutex<Vec<Weak<Out>>> = Mutex::new(Vec::new());
+static ENGINES: Mutex<Vec<(Weak<Out>, Sink)>> = Mutex::new(Vec::new());
 
-/// Lists a running engine's way out for `current_path` and the wheel's volume keys.
-pub fn register(out: &Arc<Out>) {
-    ENGINES.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(out));
+/// Lists a running engine's way out for `current_path` and the wheel's volume keys, with the
+/// sink that tells the window when the driver fails.
+pub fn register(out: &Arc<Out>, sink: &Sink) {
+    ENGINES.lock().unwrap_or_else(|e| e.into_inner()).push((Arc::downgrade(out), sink.clone()));
 }
 
-fn running() -> Vec<Arc<Out>> {
+pub fn running() -> Vec<(Arc<Out>, Sink)> {
     let mut engines = ENGINES.lock().unwrap_or_else(|e| e.into_inner());
-    engines.retain(|w| w.strong_count() > 0);
-    engines.iter().filter_map(Weak::upgrade).collect()
+    engines.retain(|(w, _)| w.strong_count() > 0);
+    engines.iter().filter_map(|(w, sink)| Some((w.upgrade()?, sink.clone()))).collect()
+}
+
+/// The engine whose driver is in use.
+pub fn active_of(engines: &[(Arc<Out>, Sink)]) -> Option<&(Arc<Out>, Sink)> {
+    engines.iter().find(|(o, _)| o.active())
 }
 
 /// The way keys go out now; none while no engine runs, when the keyboard types by itself.
@@ -431,21 +443,7 @@ pub fn current_path() -> Option<Path> {
     if engines.is_empty() {
         return None;
     }
-    let active = engines.iter().any(|o| o.active());
-    Some(path(active, ready(), elevated(), &claim(), Instant::now()))
-}
-
-/// Types `out` through the driver of a running engine, under its lock so it does not
-/// interleave with the engine's own batches; `None` when no driver is in use.
-pub fn type_active(out: &[Output]) -> Option<Typed> {
-    type_through(&running(), out)
-}
-
-fn type_through(engines: &[Arc<Out>], out: &[Output]) -> Option<Typed> {
-    engines.iter().find(|o| o.active()).and_then(|o| {
-        let mut way = o.lock();
-        way.active().then(|| way.emit(out))
-    })
+    Some(path(active_of(&engines).is_some(), ready(), elevated(), &claim(), Instant::now()))
 }
 
 /// The process-wide pace of claims, shared by every engine it runs.
@@ -462,14 +460,15 @@ pub fn elevated() -> bool {
 /// The keyboard is installed and running, this process may claim it and no recent claim
 /// failed, so keys will reach elevated windows too. Cheap: the status is polled elsewhere.
 pub fn usable() -> bool {
-    elevated() && ready() && claim().may_try(Instant::now())
+    elevated() && ready() == Some(true) && claim().may_try(Instant::now())
 }
 
-/// The last polled status of the keyboard; polling starts on the first call and reads `false`
+/// The last polled status of the keyboard; polling starts on the first call and reads `None`
 /// until it answers. A change of status starts the pace of claims over.
 #[cfg(feature = "keyboard")]
-fn ready() -> bool {
-    static READY: AtomicBool = AtomicBool::new(false);
+fn ready() -> Option<bool> {
+    const UNKNOWN: u8 = 0;
+    static READY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(UNKNOWN);
     static POLL: std::sync::Once = std::sync::Once::new();
     POLL.call_once(|| {
         std::thread::spawn(|| {
@@ -480,17 +479,20 @@ fn ready() -> bool {
                     *claim() = Claim::new();
                 }
                 was = Some(now);
-                READY.store(now, Ordering::Release);
+                READY.store(1 + u8::from(now), Ordering::Release);
                 std::thread::sleep(STATUS_POLL);
             }
         });
     });
-    READY.load(Ordering::Acquire)
+    match READY.load(Ordering::Acquire) {
+        UNKNOWN => None,
+        r => Some(r == 2),
+    }
 }
 
 #[cfg(not(feature = "keyboard"))]
-fn ready() -> bool {
-    false
+fn ready() -> Option<bool> {
+    Some(false)
 }
 
 /// Claims hidshim's keyboard; blocks for up to 5 seconds, and needs SYSTEM or administrator.
@@ -831,25 +833,13 @@ mod tests {
     }
 
     #[test]
-    fn media_goes_through_the_running_driver_only() {
-        let (idle, busy, fake) = (Arc::new(Out::default()), Arc::new(Out::default()), Fake::default());
-        let volume = [Output::Media(Media::VolumeUp)];
-        assert_eq!(type_through(std::slice::from_ref(&idle), &volume), None);
-        busy.lock().hand_over(Box::new(fake.clone()));
-        assert_eq!(type_through(&[idle, busy], &volume), Some(Typed::Driver));
-        let mut pressed = Report::default();
-        pressed.consumer[0] = 0xE9;
-        assert_eq!(*fake.sent.lock().unwrap(), [Step::Report(pressed), Step::Report(Report::default())]);
-    }
-
-    #[test]
-    fn a_failing_driver_hands_media_back_to_the_caller() {
-        let (out, fake) = (Arc::new(Out::default()), Fake::default());
-        out.lock().hand_over(Box::new(fake.clone()));
-        fake.errors.lock().unwrap().push(io::ErrorKind::NotConnected);
-        let typed = type_through(std::slice::from_ref(&out), &[Output::Media(Media::Mute)]);
-        assert_eq!(typed, Some(Typed::Failed(vec![])));
-        assert_eq!(type_through(&[out], &[Output::Media(Media::Mute)]), None);
+    fn media_follows_the_engine_with_the_driver_in_use() {
+        let sink: Sink = Arc::new(|_| {});
+        let (idle, busy) = (Arc::new(Out::default()), Arc::new(Out::default()));
+        busy.lock().hand_over(Box::new(Fake::default()));
+        let engines = [(idle, sink.clone()), (busy.clone(), sink)];
+        assert!(Arc::ptr_eq(&active_of(&engines).unwrap().0, &busy));
+        assert!(active_of(&engines[..1]).is_none());
     }
 
     #[test]
@@ -859,11 +849,13 @@ mod tests {
         failed.failed(t);
         let fine = Claim::default();
         let wait = Path::SendInput(Why::Error { retry_in: REOPEN });
-        assert_eq!(path(true, true, true, &failed, t), Path::Driver);
-        assert_eq!(path(false, false, false, &fine, t), Path::SendInput(Why::NotInstalled));
-        assert_eq!(path(false, true, false, &fine, t), Path::SendInput(Why::NeedsAdmin));
-        assert_eq!(path(false, true, true, &failed, t), wait);
-        assert_eq!(path(false, true, true, &fine, t), Path::SendInput(Why::Starting));
-        assert_eq!(path(false, true, true, &failed, t + REOPEN), Path::SendInput(Why::Starting));
+        let (yes, no) = (Some(true), Some(false));
+        assert_eq!(path(true, yes, true, &failed, t), Path::Driver);
+        assert_eq!(path(false, None, true, &fine, t), Path::SendInput(Why::Checking));
+        assert_eq!(path(false, no, false, &fine, t), Path::SendInput(Why::NotInstalled));
+        assert_eq!(path(false, yes, false, &fine, t), Path::SendInput(Why::NeedsAdmin));
+        assert_eq!(path(false, yes, true, &failed, t), wait);
+        assert_eq!(path(false, yes, true, &fine, t), Path::SendInput(Why::Starting));
+        assert_eq!(path(false, yes, true, &failed, t + REOPEN), Path::SendInput(Why::Starting));
     }
 }
