@@ -18,6 +18,8 @@ const REQUIRED: Version = if cfg!(target_arch = "aarch64") { [0, 4, 0] } else { 
 /// Its patches install in place; a new minor may change the protocol, so it comes with a
 /// new EasyRazer that pins it.
 const PINNED: [u32; 2] = [0, 5];
+/// The first hidshim with the virtual keyboard.
+const KEYBOARD: Version = [0, 5, 0];
 /// The release asset with the driver built in for this build's architecture.
 const RELEASE_EXE: &str = if cfg!(target_arch = "aarch64") { "hidshim-arm64.exe" } else { "hidshim.exe" };
 const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\hidshim";
@@ -52,6 +54,17 @@ fn pick(releases: &[Release]) -> Option<String> {
 }
 
 pub use super::DriverStatus as Status;
+use super::KeyboardDriver;
+
+fn keyboard_driver(ready: bool, installed: bool, version: Option<Version>) -> KeyboardDriver {
+    if ready {
+        KeyboardDriver::Ready
+    } else if installed && version.is_some_and(|v| v < KEYBOARD) {
+        KeyboardDriver::Outdated
+    } else {
+        KeyboardDriver::Missing
+    }
+}
 
 fn parse_version(text: &str) -> Option<Version> {
     let mut parts = [0; 3];
@@ -130,8 +143,10 @@ pub fn status() -> Result<Status, String> {
     let installed = hidshim::status().map_err(|e| e.to_string())? != hidshim::Status::NotInstalled;
     let program = program();
     let version = program.as_ref().and_then(|(_, v)| *v);
+    let keyboard = cfg!(feature = "keyboard") && matches!(hidshim::Keyboard::status(), Ok(hidshim::Status::Ready));
     Ok(Status {
         installed,
+        keyboard: keyboard_driver(keyboard, installed, version),
         // A hand-installed driver has no program to compare; the pad checks its protocol on open.
         ready: installed && version.is_none_or(supported),
         version: version.map(|v| v.map(|part| part.to_string()).join(".")),
@@ -356,6 +371,15 @@ fn remove_legacy() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_keyboard_is_missing_or_outdated_by_the_installed_hidshim() {
+        assert_eq!(keyboard_driver(true, true, Some([0, 5, 0])), KeyboardDriver::Ready);
+        assert_eq!(keyboard_driver(false, true, Some([0, 4, 3])), KeyboardDriver::Outdated);
+        assert_eq!(keyboard_driver(false, true, Some([0, 5, 1])), KeyboardDriver::Missing);
+        assert_eq!(keyboard_driver(false, true, None), KeyboardDriver::Missing);
+        assert_eq!(keyboard_driver(false, false, None), KeyboardDriver::Missing);
+    }
 
     #[test]
     fn installation_and_removal_cannot_overlap() {

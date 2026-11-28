@@ -1,6 +1,7 @@
 //! The Settings tab: the app, the keyboard, the gamepad driver and the developer switches.
 
-use easyrazer_backend::api::AppSettings;
+use easyrazer_backend::api::{self, AppSettings};
+use easyrazer_backend::gamepad::KeyboardDriver;
 use easyrazer_backend::i18n;
 use easyrazer_backend::settings::CloseAction;
 use egui::{RichText, Stroke, Ui};
@@ -164,6 +165,23 @@ fn keyboard_group(app: &mut App, ui: &mut Ui, s: &AppSettings) {
             });
         }
     });
+    key_path_row(app, ui);
+}
+
+/// Shown while driver mode runs: the way keys reach Windows, and why it is not the driver.
+fn key_path_row(app: &App, ui: &mut Ui) {
+    let Some(path) = api::key_path() else { return };
+    let line = crate::keypath::describe(path, app.gamepad.driver.as_ref().map(|d| d.keyboard));
+    // The state moves without an event: the status poll, a failed claim, a retry.
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+    let hint = line.why.map(|key| match line.retry {
+        Some(seconds) => app.tf(key, &[("seconds", &seconds.to_string())]),
+        None => app.t(key),
+    });
+    let (text, color) = if line.driver { (app.t("keyboard.viaDriver"), theme::ACCENT) } else { (app.t("keyboard.viaSendInput"), theme::MUTED) };
+    row(ui, &app.t("keyboard.path"), hint.as_deref(), WIDE, |ui| {
+        ui.label(RichText::new(text).color(color));
+    });
 }
 
 fn driver_group(app: &mut App, ui: &mut Ui) {
@@ -191,6 +209,15 @@ fn driver_group(app: &mut App, ui: &mut Ui) {
             ui.spinner();
         }
     });
+    let keyboard = status.as_ref().filter(|_| op.is_none()).map(|d| d.keyboard);
+    if let Some(k) = keyboard {
+        let (text, color) = match k {
+            KeyboardDriver::Ready => ("keyboard.driverReady", theme::ACCENT),
+            KeyboardDriver::Outdated => ("keyboard.driverOutdated", theme::WARN),
+            KeyboardDriver::Missing => ("keyboard.driverMissing", theme::MUTED),
+        };
+        ui.label(RichText::new(format!("{}: {}", app.t("keyboard.driver"), app.t(text))).small().color(color));
+    }
     ui.add(egui::Label::new(RichText::new(app.t("settings.hints.driver")).small().color(theme::MUTED)).wrap());
     if status.as_ref().is_some_and(|d| d.legacy) {
         ui.label(RichText::new(app.t("gamepad.legacyInstalled")).small().color(theme::WARN));
@@ -207,8 +234,13 @@ fn driver_group(app: &mut App, ui: &mut Ui) {
                 gamepad::install(app);
             }
         }
-        if update.is_some() && widgets::primary(ui, app.t("gamepad.updatePatch"), op.is_none()).clicked() {
+        // The update that brings the keyboard does not wait for the update check.
+        let adds_keyboard = keyboard == Some(KeyboardDriver::Outdated);
+        if (update.is_some() || adds_keyboard) && widgets::primary(ui, app.t("gamepad.updatePatch"), op.is_none()).clicked() {
             gamepad::change_driver(app, DriverOp::Update, false);
+        }
+        if installed && outdated.is_none() && keyboard == Some(KeyboardDriver::Missing) && widgets::primary(ui, app.t("keyboard.install"), op.is_none()).clicked() {
+            gamepad::change_driver(app, DriverOp::Install, false);
         }
         let label = app.t(if installed { "gamepad.uninstall" } else { "gamepad.install" });
         let b = egui::Button::image_and_text(icons::image(Icon::shield, 16.0, theme::TEXT), label);

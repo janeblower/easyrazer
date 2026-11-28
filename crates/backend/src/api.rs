@@ -224,6 +224,13 @@ pub fn latest_release() -> Result<String, String> {
     crate::updates::latest()
 }
 
+pub use crate::hidout::{Path as KeyPath, Why as KeyPathWhy};
+
+/// How keys go out while driver mode runs; none while it does not.
+pub fn key_path() -> Option<KeyPath> {
+    crate::hidout::current_path()
+}
+
 pub fn gamepad_driver() -> Result<gamepad::drivers::Status, String> {
     gamepad::drivers::status()
 }
