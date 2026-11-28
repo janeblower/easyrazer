@@ -102,10 +102,10 @@ fn warn_if_synapse_running() {
     let out = std::process::Command::new("tasklist")
         .args(["/FI", "IMAGENAME eq RazerAppEngine.exe", "/NH"])
         .output();
-    if let Ok(o) = out {
-        if String::from_utf8_lossy(&o.stdout).contains("RazerAppEngine") {
-            eprintln!("warning: Synapse (RazerAppEngine) is running and may interleave commands on MI_03");
-        }
+    if let Ok(o) = out
+        && String::from_utf8_lossy(&o.stdout).contains("RazerAppEngine")
+    {
+        eprintln!("warning: Synapse (RazerAppEngine) is running and may interleave commands on MI_03");
     }
 }
 
@@ -343,10 +343,10 @@ fn stream(api: &HidApi, a: &[String]) -> Result<()> {
     let mut buf = [0u8; 64];
     while std::time::Instant::now() < end {
         for (col, d) in &devs {
-            if let Ok(n) = d.read_timeout(&mut buf, 1) {
-                if n > 0 {
-                    println!("{:6} {col} {}", start.elapsed().as_millis(), hex(&buf[..n]));
-                }
+            if let Ok(n) = d.read_timeout(&mut buf, 1)
+                && n > 0
+            {
+                println!("{:6} {col} {}", start.elapsed().as_millis(), hex(&buf[..n]));
             }
         }
     }
