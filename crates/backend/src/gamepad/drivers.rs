@@ -17,7 +17,7 @@ const REQUIRED: Version = if cfg!(target_arch = "aarch64") { [0, 4, 0] } else { 
 /// The hidshim minor this build speaks to, the one its `hidshim` dependency is tagged with.
 /// Its patches install in place; a new minor may change the protocol, so it comes with a
 /// new EasyRazer that pins it.
-const PINNED: [u32; 2] = [0, 4];
+const PINNED: [u32; 2] = [0, 5];
 /// The release asset with the driver built in for this build's architecture.
 const RELEASE_EXE: &str = if cfg!(target_arch = "aarch64") { "hidshim-arm64.exe" } else { "hidshim.exe" };
 const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\hidshim";

@@ -88,15 +88,45 @@ impl Drop for ThreadBoost {
 /// auto-repeat interval, or the step of a macro with 1 ms delays.
 #[cfg(debug_assertions)]
 pub fn trace_emit(events: usize) {
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
     use std::time::Instant;
-    static ON: OnceLock<bool> = OnceLock::new();
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    if events == 0 || !*ON.get_or_init(|| std::env::var_os("EASYRAZER_TRACE_TIMING").is_some()) {
+    if events == 0 || !tracing() {
         return;
     }
     let now = Instant::now();
     if let Some(prev) = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now) {
         eprintln!("emit gap {} us ({events} events)", now.duration_since(prev).as_micros());
     }
+}
+
+#[cfg(debug_assertions)]
+fn tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("EASYRAZER_TRACE_TIMING").is_some())
+}
+
+/// With `EASYRAZER_TRACE_TIMING` set, collects the time from a report's arrival to its typed
+/// events reaching the driver or `SendInput`, and prints p50 and p99 per way, in µs, every
+/// `TRACE_BATCH` batches.
+#[cfg(debug_assertions)]
+pub fn trace_latency(driver: bool, read: std::time::Instant) {
+    use std::sync::Mutex;
+    const TRACE_BATCH: usize = 200;
+    static SAMPLES: Mutex<[Vec<u128>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+    if !tracing() {
+        return;
+    }
+    let us = read.elapsed().as_micros();
+    let mut samples = SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    let v = &mut samples[usize::from(driver)];
+    v.push(us);
+    if v.len() < TRACE_BATCH {
+        return;
+    }
+    v.sort_unstable();
+    let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+    let way = if driver { "driver" } else { "SendInput" };
+    eprintln!("| Key report ({way}, {} batches) | {} | {} |", v.len(), at(0.5), at(0.99));
+    v.clear();
 }

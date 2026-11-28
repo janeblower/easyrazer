@@ -1066,13 +1066,33 @@ impl Device {
         }
     }
 
+    /// The engine claimed the virtual keyboard or let it go; returns whether it types through it.
+    pub fn keyboard_driver_changed(&mut self) -> bool {
+        if self.blocked {
+            self.sync_engine();
+        }
+        self.engine.as_ref().is_some_and(|e| e.alive() && e.driver())
+    }
+
+    /// Typed keys would be dropped: the focused window refuses `SendInput` and no virtual keyboard
+    /// types, or is about to, instead.
+    fn input_blocked(&self) -> bool {
+        if !self.blocked {
+            return false;
+        }
+        match &self.engine {
+            Some(e) if e.alive() => !(e.driver() || e.claiming()),
+            _ => !crate::hidout::usable(),
+        }
+    }
+
     /// Runs the engine, and driver mode with it, while the app is in driver mode, Synapse is away
     /// and injected keys reach the focused window.
     fn sync_engine(&mut self) {
         if self.engine.as_ref().is_some_and(|e| !e.alive()) {
             self.engine = None;
         }
-        if self.synapse || self.blocked || !self.data().driver_mode || !self.may_write() {
+        if self.synapse || self.input_blocked() || !self.data().driver_mode || !self.may_write() {
             self.stop_engine();
             return;
         }
@@ -1089,7 +1109,7 @@ impl Device {
         let Some(sink) = self.sink.clone() else { return };
         let (t, _) = self.control.as_ref().unwrap();
         // Readers first: if they cannot open, the keyboard never leaves hardware mode.
-        let started = EngineHandle::start(&self.api, self.unit.as_ref().unwrap(), cfg, sink, profile, gamepad, request, self.gamepad.clone())
+        let started = EngineHandle::start(&self.api, self.unit.as_ref().unwrap(), cfg, sink, (profile, gamepad, request), self.gamepad.clone())
             .and_then(|h| control::set_driver_mode(t).map(|()| h).map_err(|e| e.to_string()));
         match started {
             Ok(h) => {

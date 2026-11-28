@@ -1776,8 +1776,8 @@ dependencies = [
 
 [[package]]
 name = "hidshim"
-version = "0.4.0"
-source = "git+https://github.com/janeblower/hidshim?tag=0.4.0#5e30db830041eb36f44e7b9dddec8aafe392d1fd"
+version = "0.5.0"
+source = "git+https://github.com/janeblower/hidshim?tag=0.5.0#71e4659cf2293e85c6d8f927f506c98beb5b18b4"
 dependencies = [
  "windows-sys 0.61.2",
 ]

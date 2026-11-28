@@ -146,6 +146,9 @@ pub enum Output {
     ToggleGamepad,
     /// Snap Tap turned on or off.
     SnapTap(bool),
+    /// The app's engine thread claimed the virtual HID keyboard or let it go; the engine itself
+    /// never reports it.
+    KeyboardDriver,
     /// The first key still pressed, for the UI: the key (0 when none is), its depth, how far it
     /// moved since its last extreme — what Rapid Trigger measures — and whether it is down.
     Depth { key: u8, depth: u8, travel: u8, down: bool },
@@ -291,12 +294,14 @@ pub struct Engine {
     game: bool,
     /// Held keys of each `cfg.snap` group, oldest press first.
     order: Vec<Vec<u8>>,
+    /// Off when keys go out as a real keyboard: Windows repeats them itself.
+    repeats: bool,
 }
 
 impl Engine {
     pub fn new(cfg: Config) -> Self {
         let order = vec![Vec::new(); cfg.snap.len()];
-        Self { cfg, keys: [KeyState::default(); 256], held: Vec::new(), repeat: None, plays: Vec::new(), lead: None, shown: (0, false), game: false, order }
+        Self { cfg, keys: [KeyState::default(); 256], held: Vec::new(), repeat: None, plays: Vec::new(), lead: None, shown: (0, false), game: false, order, repeats: true }
     }
 
     pub fn set_config(&mut self, cfg: Config) {
@@ -306,15 +311,24 @@ impl Engine {
         self.cfg = cfg;
     }
 
+    /// Turns the engine's own key repeat on or off. The newest key is still tracked while off,
+    /// so turning it on at `now` repeats a key held all along after the usual delay.
+    pub fn set_repeat(&mut self, on: bool, now: Instant) {
+        if on && !self.repeats {
+            self.repeat = self.repeat.map(|(key, _)| (key, now + self.cfg.repeat_delay));
+        }
+        self.repeats = on;
+    }
+
     pub fn feed_depth(&mut self, depth: &[u8; 256], now: Instant) -> Vec<Output> {
         let mut out = Vec::new();
         let fn_held = self.held.contains(&RAZER_FN);
-        for id in 1..256 {
+        for (id, &d) in depth.iter().enumerate().skip(1) {
             let k = &mut self.keys[id];
             // A key keeps the layer it went down in until it is up again.
             let fn_layer = if k.down { k.fn_layer } else { fn_held };
             let (act, rt) = if fn_layer { (self.cfg.fn_act[id], None) } else { (self.cfg.act[id], self.cfg.rapid[id]) };
-            let Some(down) = step(k, depth[id], act, rt, self.cfg.margin) else { continue };
+            let Some(down) = step(k, d, act, rt, self.cfg.margin) else { continue };
             k.fn_layer = fn_layer;
             let key = id as u8;
             match self.group(key).filter(|_| !fn_layer) {
@@ -484,7 +498,7 @@ impl Engine {
 
     fn repeat_tick(&mut self, now: Instant) -> Vec<Output> {
         match self.repeat {
-            Some((source, at)) if now >= at => {
+            Some((source, at)) if self.repeats && now >= at => {
                 // After a stall, repeat once and resume the cadence from now.
                 let next = at + self.cfg.repeat_interval;
                 self.repeat = Some((source, if next < now { now + self.cfg.repeat_interval } else { next }));
@@ -498,7 +512,7 @@ impl Engine {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        self.repeat.map(|(_, at)| at).into_iter().chain(self.plays.iter().map(|p| p.at)).min()
+        self.repeat.filter(|_| self.repeats).map(|(_, at)| at).into_iter().chain(self.plays.iter().map(|p| p.at)).min()
     }
 
     /// Releases injected outputs before changing bindings.
@@ -779,6 +793,36 @@ mod tests {
         assert_eq!(e.feed_depth(&depth(&[]), t + Duration::from_millis(540)), [key(A, false)]);
         assert!(e.tick(t + Duration::from_secs(2)).is_empty());
         assert_eq!(e.deadline(), None);
+    }
+
+    #[test]
+    fn no_autorepeat_while_repeat_is_off() {
+        let (mut e, t) = (engine(), Instant::now());
+        e.feed_depth(&depth(&[(A, 150)]), t);
+        e.set_repeat(false, t);
+        assert_eq!(e.deadline(), None);
+        assert!(e.tick(t + Duration::from_secs(2)).is_empty());
+        e.feed_depth(&depth(&[]), t + Duration::from_secs(3));
+        assert_eq!(e.feed_depth(&depth(&[(A, 150)]), t + Duration::from_secs(4)), [key(A, true)]);
+        assert!(e.tick(t + Duration::from_secs(9)).is_empty());
+        e.set_repeat(true, t + Duration::from_secs(9));
+        e.feed_depth(&depth(&[]), t + Duration::from_secs(10));
+        e.feed_depth(&depth(&[(A, 150)]), t + Duration::from_secs(11));
+        assert_eq!(e.tick(t + Duration::from_millis(11_500)), [key(A, true)]);
+    }
+
+    #[test]
+    fn a_key_held_while_repeat_was_off_repeats_once_it_is_on() {
+        let (mut e, t) = (engine(), Instant::now());
+        e.set_repeat(false, t);
+        e.feed_depth(&depth(&[(A, 150)]), t);
+        e.set_repeat(true, t + Duration::from_secs(5));
+        assert!(e.tick(t + Duration::from_millis(5_499)).is_empty(), "the delay starts anew");
+        assert_eq!(e.tick(t + Duration::from_millis(5_500)), [key(A, true)]);
+        e.feed_depth(&depth(&[]), t + Duration::from_secs(6));
+        e.set_repeat(false, t + Duration::from_secs(7));
+        e.set_repeat(true, t + Duration::from_secs(8));
+        assert_eq!(e.deadline(), None, "a released key does not repeat");
     }
 
     #[test]
