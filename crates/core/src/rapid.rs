@@ -311,12 +311,13 @@ impl Engine {
         self.cfg = cfg;
     }
 
-    /// Turns the engine's own key repeat on or off; off also drops a pending repeat.
-    pub fn set_repeat(&mut self, on: bool) {
-        self.repeats = on;
-        if !on {
-            self.repeat = None;
+    /// Turns the engine's own key repeat on or off. The newest key is still tracked while off,
+    /// so turning it on at `now` repeats a key held all along after the usual delay.
+    pub fn set_repeat(&mut self, on: bool, now: Instant) {
+        if on && !self.repeats {
+            self.repeat = self.repeat.map(|(key, _)| (key, now + self.cfg.repeat_delay));
         }
+        self.repeats = on;
     }
 
     pub fn feed_depth(&mut self, depth: &[u8; 256], now: Instant) -> Vec<Output> {
@@ -454,7 +455,7 @@ impl Engine {
         k.sent = Some(action);
         press(action, out);
         match action {
-            Action::Key { .. } if self.repeats => self.repeat = Some((key, now + self.cfg.repeat_delay)),
+            Action::Key { .. } => self.repeat = Some((key, now + self.cfg.repeat_delay)),
             Action::Macro { id, mode, count } => self.start(key, id, mode, count, now),
             _ => {}
         }
@@ -497,7 +498,7 @@ impl Engine {
 
     fn repeat_tick(&mut self, now: Instant) -> Vec<Output> {
         match self.repeat {
-            Some((source, at)) if now >= at => {
+            Some((source, at)) if self.repeats && now >= at => {
                 // After a stall, repeat once and resume the cadence from now.
                 let next = at + self.cfg.repeat_interval;
                 self.repeat = Some((source, if next < now { now + self.cfg.repeat_interval } else { next }));
@@ -511,7 +512,7 @@ impl Engine {
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        self.repeat.map(|(_, at)| at).into_iter().chain(self.plays.iter().map(|p| p.at)).min()
+        self.repeat.filter(|_| self.repeats).map(|(_, at)| at).into_iter().chain(self.plays.iter().map(|p| p.at)).min()
     }
 
     /// Releases injected outputs before changing bindings.
@@ -798,16 +799,30 @@ mod tests {
     fn no_autorepeat_while_repeat_is_off() {
         let (mut e, t) = (engine(), Instant::now());
         e.feed_depth(&depth(&[(A, 150)]), t);
-        e.set_repeat(false);
+        e.set_repeat(false, t);
         assert_eq!(e.deadline(), None);
         assert!(e.tick(t + Duration::from_secs(2)).is_empty());
         e.feed_depth(&depth(&[]), t + Duration::from_secs(3));
         assert_eq!(e.feed_depth(&depth(&[(A, 150)]), t + Duration::from_secs(4)), [key(A, true)]);
         assert!(e.tick(t + Duration::from_secs(9)).is_empty());
-        e.set_repeat(true);
+        e.set_repeat(true, t + Duration::from_secs(9));
         e.feed_depth(&depth(&[]), t + Duration::from_secs(10));
         e.feed_depth(&depth(&[(A, 150)]), t + Duration::from_secs(11));
         assert_eq!(e.tick(t + Duration::from_millis(11_500)), [key(A, true)]);
+    }
+
+    #[test]
+    fn a_key_held_while_repeat_was_off_repeats_once_it_is_on() {
+        let (mut e, t) = (engine(), Instant::now());
+        e.set_repeat(false, t);
+        e.feed_depth(&depth(&[(A, 150)]), t);
+        e.set_repeat(true, t + Duration::from_secs(5));
+        assert!(e.tick(t + Duration::from_millis(5_499)).is_empty(), "the delay starts anew");
+        assert_eq!(e.tick(t + Duration::from_millis(5_500)), [key(A, true)]);
+        e.feed_depth(&depth(&[]), t + Duration::from_secs(6));
+        e.set_repeat(false, t + Duration::from_secs(7));
+        e.set_repeat(true, t + Duration::from_secs(8));
+        assert_eq!(e.deadline(), None, "a released key does not repeat");
     }
 
     #[test]

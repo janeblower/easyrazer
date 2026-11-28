@@ -3,7 +3,7 @@
 
 use std::io;
 use std::ops::RangeInclusive;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,13 @@ const KEYS: RangeInclusive<u8> = 0x04..=0xE7;
 const FULL_RING_WAIT: Duration = Duration::from_millis(2);
 const FULL_RING_POLL: Duration = Duration::from_micros(100);
 const HIGH_INTEGRITY: u32 = 0x3000;
+/// The first wait after a failed claim, and how often a running engine checks its claim.
+pub const REOPEN: Duration = Duration::from_secs(10);
+const CLAIM_MAX: Duration = Duration::from_secs(5 * 60);
+/// A driver up this long failed for a new reason, not the old one again.
+const CLAIM_STEADY: Duration = Duration::from_secs(60);
+#[cfg(feature = "keyboard")]
+const STATUS_POLL: Duration = Duration::from_secs(5);
 
 /// Everything held down, in the driver's terms.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -198,7 +205,7 @@ pub enum Typed {
 struct State {
     device: Option<Box<dyn Device>>,
     held: Report,
-    /// The engine's key and mouse button presses the driver holds.
+    /// The engine's key and mouse button presses not released yet, whichever way they went.
     pressed: Vec<Output>,
     closed: bool,
 }
@@ -256,28 +263,36 @@ impl Way<'_> {
         self.state.device.is_some()
     }
 
-    /// Types through `device` from now on, holding nothing; `false` once closed, and the device
-    /// is dropped then.
-    pub fn attach(&mut self, device: Box<dyn Device>) -> bool {
+    /// Types through `device` from now on and returns what the engine holds, which went down
+    /// through `SendInput`: the caller releases it there and presses it again here. `None` once
+    /// closed, and the device is dropped then.
+    pub fn hand_over(&mut self, device: Box<dyn Device>) -> Option<Vec<Output>> {
         if self.state.closed {
-            return false;
+            return None;
         }
+        let pressed = std::mem::take(&mut self.state.pressed);
         *self.state = State { device: Some(device), ..State::default() };
         self.out.active.store(true, Ordering::Release);
-        true
+        Some(pressed)
     }
 
     pub fn emit(&mut self, out: &[Output]) -> Typed {
         let State { device, held, pressed, .. } = &mut *self.state;
-        let Some(d) = device else { return Typed::Absent };
+        let Some(d) = device else {
+            track(pressed, out);
+            return Typed::Absent;
+        };
         let steps = plan(held, out);
         if steps.iter().try_for_each(|step| send(d.as_mut(), step)).is_ok() {
             track(pressed, out);
             return Typed::Driver;
         }
         let before = std::mem::take(pressed);
-        *self.state = State::default();
+        let mut after = before.clone();
+        track(&mut after, out);
+        *self.state = State { pressed: after, ..State::default() };
         self.out.active.store(false, Ordering::Release);
+        claim().failed(Instant::now());
         Typed::Failed(before)
     }
 }
@@ -298,6 +313,18 @@ fn track(pressed: &mut Vec<Output>, out: &[Output]) {
     }
 }
 
+/// The releases of `pressed`.
+pub fn released(pressed: &[Output]) -> Vec<Output> {
+    pressed
+        .iter()
+        .map(|&o| match o {
+            Output::Key { key, .. } => Output::Key { key, down: false },
+            Output::Mouse { button, .. } => Output::Mouse { button, down: false },
+            o => o,
+        })
+        .collect()
+}
+
 fn send(d: &mut dyn Device, step: &Step) -> io::Result<()> {
     let give_up = Instant::now() + FULL_RING_WAIT;
     loop {
@@ -312,20 +339,87 @@ fn send(d: &mut dyn Device, step: &Step) -> io::Result<()> {
     }
 }
 
-/// The process may claim the keyboard: it runs elevated or as SYSTEM.
-pub fn elevated() -> bool {
-    crate::sys::integrity(crate::sys::current_process()).is_some_and(|l| l >= HIGH_INTEGRITY)
+/// Paces claims of the keyboard so a driver that opens and fails again does not flap between
+/// ways: after a failure the next try waits twice as long as the last, up to `CLAIM_MAX`, and a
+/// driver that ran for `CLAIM_STEADY` starts the pace over.
+#[derive(Debug, Default)]
+pub struct Claim {
+    delay: Duration,
+    up: Option<Instant>,
+    retry_at: Option<Instant>,
 }
 
-/// The keyboard is installed and running and this process may claim it, so keys will reach
-/// elevated windows too.
-#[cfg(feature = "keyboard")]
+impl Claim {
+    const fn new() -> Self {
+        Self { delay: Duration::ZERO, up: None, retry_at: None }
+    }
+
+    pub fn attached(&mut self, now: Instant) {
+        self.up = Some(now);
+        self.retry_at = None;
+    }
+
+    /// The claim failed, or the claimed driver did.
+    pub fn failed(&mut self, now: Instant) {
+        let steady = self.up.take().is_some_and(|up| now.duration_since(up) >= CLAIM_STEADY);
+        self.delay = if steady || self.delay.is_zero() { REOPEN } else { (self.delay * 2).min(CLAIM_MAX) };
+        self.retry_at = Some(now + self.delay);
+    }
+
+    pub fn may_try(&self, now: Instant) -> bool {
+        self.retry_at.is_none_or(|t| now >= t)
+    }
+
+    /// Until the next try.
+    pub fn wait(&self, now: Instant) -> Duration {
+        self.retry_at.map_or(Duration::ZERO, |t| t.saturating_duration_since(now))
+    }
+}
+
+static CLAIM: Mutex<Claim> = Mutex::new(Claim::new());
+
+/// The process-wide pace of claims, shared by every engine it runs.
+pub fn claim() -> MutexGuard<'static, Claim> {
+    CLAIM.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The process may claim the keyboard: it runs elevated or as SYSTEM.
+pub fn elevated() -> bool {
+    static ELEVATED: OnceLock<bool> = OnceLock::new();
+    *ELEVATED.get_or_init(|| crate::sys::integrity(crate::sys::current_process()).is_some_and(|l| l >= HIGH_INTEGRITY))
+}
+
+/// The keyboard is installed and running, this process may claim it and no recent claim
+/// failed, so keys will reach elevated windows too. Cheap: the status is polled elsewhere.
 pub fn usable() -> bool {
-    elevated() && matches!(hidshim::Keyboard::status(), Ok(hidshim::Status::Ready))
+    elevated() && ready() && claim().may_try(Instant::now())
+}
+
+/// The last polled status of the keyboard; polling starts on the first call and reads `false`
+/// until it answers. A change of status starts the pace of claims over.
+#[cfg(feature = "keyboard")]
+fn ready() -> bool {
+    static READY: AtomicBool = AtomicBool::new(false);
+    static POLL: std::sync::Once = std::sync::Once::new();
+    POLL.call_once(|| {
+        std::thread::spawn(|| {
+            let mut was = None;
+            loop {
+                let now = matches!(hidshim::Keyboard::status(), Ok(hidshim::Status::Ready));
+                if was.is_some_and(|w| w != now) {
+                    *claim() = Claim::new();
+                }
+                was = Some(now);
+                READY.store(now, Ordering::Release);
+                std::thread::sleep(STATUS_POLL);
+            }
+        });
+    });
+    READY.load(Ordering::Acquire)
 }
 
 #[cfg(not(feature = "keyboard"))]
-pub fn usable() -> bool {
+fn ready() -> bool {
     false
 }
 
@@ -526,7 +620,7 @@ mod tests {
     #[test]
     fn a_driver_gets_the_reports_in_order() {
         let (out, fake) = (Out::default(), Fake::default());
-        assert!(out.lock().attach(Box::new(fake.clone())));
+        assert!(out.lock().hand_over(Box::new(fake.clone())).is_some());
         assert!(out.active());
         assert_eq!(out.lock().emit(&[key(A, true)]), Typed::Driver);
         assert_eq!(out.lock().emit(&[key(A, false), key(D, true)]), Typed::Driver);
@@ -537,7 +631,7 @@ mod tests {
     fn a_full_ring_is_retried() {
         let (out, fake) = (Out::default(), Fake::default());
         fake.errors.lock().unwrap().push(io::ErrorKind::WouldBlock);
-        out.lock().attach(Box::new(fake.clone()));
+        out.lock().hand_over(Box::new(fake.clone()));
         assert_eq!(out.lock().emit(&[key(A, true)]), Typed::Driver);
         assert_eq!(fake.sent.lock().unwrap().len(), 1);
     }
@@ -546,7 +640,7 @@ mod tests {
     fn a_stuck_ring_lets_the_driver_go() {
         let (out, fake) = (Out::default(), Fake::default());
         fake.errors.lock().unwrap().extend([io::ErrorKind::WouldBlock; 1000]);
-        out.lock().attach(Box::new(fake.clone()));
+        out.lock().hand_over(Box::new(fake.clone()));
         assert_eq!(out.lock().emit(&[key(A, true)]), Typed::Failed(vec![]));
         assert!(!out.active());
     }
@@ -554,7 +648,7 @@ mod tests {
     #[test]
     fn a_failed_driver_hands_back_what_the_engine_held() {
         let (out, fake) = (Out::default(), Fake::default());
-        out.lock().attach(Box::new(fake.clone()));
+        out.lock().hand_over(Box::new(fake.clone()));
         let back = Output::Mouse { button: Mouse::Back, down: true };
         out.lock().emit(&[key(A, true), key(D, true), back, key(A, false)]);
         fake.errors.lock().unwrap().push(io::ErrorKind::NotConnected);
@@ -567,16 +661,16 @@ mod tests {
     fn a_closed_way_out_refuses_a_driver() {
         let out = Out::default();
         out.close();
-        assert!(!out.lock().attach(Box::new(Fake::default())));
+        assert!(out.lock().hand_over(Box::new(Fake::default())).is_none());
         assert!(!out.active());
     }
 
     #[test]
     fn a_new_driver_starts_with_nothing_held() {
         let (out, first, second) = (Out::default(), Fake::default(), Fake::default());
-        out.lock().attach(Box::new(first));
+        out.lock().hand_over(Box::new(first));
         out.lock().emit(&[key(A, true)]);
-        out.lock().attach(Box::new(second.clone()));
+        out.lock().hand_over(Box::new(second.clone()));
         out.lock().emit(&[key(D, true)]);
         assert_eq!(reports(&second.sent.lock().unwrap()), [vec![U_D]]);
     }
@@ -592,15 +686,77 @@ mod tests {
             let (out, fake, started) = (out.clone(), fake.clone(), started.clone());
             move || {
                 started.wait();
-                out.lock().attach(Box::new(fake))
+                out.lock().hand_over(Box::new(fake))
             }
         });
         started.wait();
         assert!(!way.active());
         assert_eq!(way.emit(&[key(A, true)]), Typed::Absent);
         drop(way);
-        assert!(switch.join().unwrap());
+        assert_eq!(switch.join().unwrap(), Some(vec![key(A, true)]));
         assert_eq!(out.lock().emit(&[key(D, true)]), Typed::Driver);
         assert_eq!(reports(&fake.sent.lock().unwrap()), [vec![U_D]]);
+    }
+
+    #[test]
+    fn a_hand_over_returns_what_send_input_holds() {
+        let (out, fake) = (Out::default(), Fake::default());
+        let back = Output::Mouse { button: Mouse::Back, down: true };
+        out.lock().emit(&[key(A, true), key(D, true), back, key(D, false)]);
+        let mut way = out.lock();
+        let held = way.hand_over(Box::new(fake.clone())).unwrap();
+        assert_eq!(held, [key(A, true), back]);
+        assert_eq!(released(&held), [key(A, false), Output::Mouse { button: Mouse::Back, down: false }]);
+        assert_eq!(way.emit(&held), Typed::Driver);
+        drop(way);
+        let sent = fake.sent.lock().unwrap();
+        assert_eq!(*sent.last().unwrap(), Step::Report(Report { buttons: 0x08, ..keys(&[U_A]) }));
+    }
+
+    #[test]
+    fn after_a_failure_send_input_holds_the_batch_too() {
+        let (out, fake) = (Out::default(), Fake::default());
+        out.lock().hand_over(Box::new(fake.clone()));
+        out.lock().emit(&[key(A, true)]);
+        fake.errors.lock().unwrap().push(io::ErrorKind::NotConnected);
+        assert_eq!(out.lock().emit(&[key(D, true)]), Typed::Failed(vec![key(A, true)]));
+        assert_eq!(out.lock().hand_over(Box::new(Fake::default())).unwrap(), [key(A, true), key(D, true)]);
+    }
+
+    #[test]
+    fn failed_claims_back_off_up_to_five_minutes() {
+        let (mut c, t) = (Claim::default(), Instant::now());
+        assert!(c.may_try(t));
+        let mut waits = Vec::new();
+        let mut now = t;
+        for _ in 0..7 {
+            c.failed(now);
+            assert!(!c.may_try(now), "a failed claim is not tried again at once");
+            waits.push(c.wait(now).as_secs());
+            now += c.wait(now);
+            assert!(c.may_try(now));
+        }
+        assert_eq!(waits, [10, 20, 40, 80, 160, 300, 300]);
+    }
+
+    #[test]
+    fn a_driver_that_flaps_keeps_backing_off() {
+        let (mut c, t) = (Claim::default(), Instant::now());
+        c.failed(t);
+        c.attached(t + Duration::from_secs(10));
+        c.failed(t + Duration::from_secs(20));
+        assert_eq!(c.wait(t + Duration::from_secs(20)), Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_driver_that_ran_a_minute_starts_the_pace_over() {
+        let (mut c, t) = (Claim::default(), Instant::now());
+        for i in 0..4 {
+            c.failed(t + Duration::from_secs(i));
+        }
+        c.attached(t + Duration::from_secs(400));
+        assert!(c.may_try(t + Duration::from_secs(400)));
+        c.failed(t + Duration::from_secs(460));
+        assert_eq!(c.wait(t + Duration::from_secs(460)), REOPEN);
     }
 }

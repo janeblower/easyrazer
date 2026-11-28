@@ -33,8 +33,6 @@ pub type Sink = Arc<dyn Fn(Output) + Send + Sync>;
 
 /// Longest a reader blocks, so a stop request is noticed.
 const POLL: Duration = Duration::from_millis(100);
-/// How often a running engine tries again to claim the virtual keyboard it could not.
-const REOPEN: Duration = Duration::from_secs(10);
 /// How long a stopping engine waits for a claim in progress; one that takes longer lets the
 /// keyboard go as soon as it has it.
 const OPENER_WAIT: Duration = Duration::from_millis(100);
@@ -222,8 +220,8 @@ impl Drop for Opener {
 }
 
 /// Claims the virtual keyboard off the caller's thread, since that blocks for up to 5 seconds,
-/// and again every `REOPEN` while it is not claimed. Without elevation it cannot, so it does not
-/// try; `SendInput` types meanwhile.
+/// and again at the pace of `hidout::claim` while it is not claimed. Without elevation it
+/// cannot, so it does not try; `SendInput` types meanwhile.
 fn open_keyboard(engine: Arc<Mutex<Engine>>, stop: Arc<AtomicBool>, sink: Sink, out: Arc<Out>) -> Opener {
     let (cancel, cancelled) = mpsc::channel::<()>();
     let (finished, done) = mpsc::channel::<()>();
@@ -233,17 +231,37 @@ fn open_keyboard(engine: Arc<Mutex<Engine>>, stop: Arc<AtomicBool>, sink: Sink, 
             out.tried();
             return sink(Output::KeyboardDriver);
         }
+        // Starts polling the status, which `Device` reads without waiting.
+        hidout::usable();
+        let mut wait = Duration::ZERO;
         loop {
-            if !out.active() {
-                let attached = hidout::open().is_ok_and(|d| switch(&engine, &stop, &sink, &out, d));
-                let first = out.trying();
-                out.tried();
-                if attached || first {
-                    sink(Output::KeyboardDriver);
-                }
-            }
-            if !matches!(cancelled.recv_timeout(REOPEN), Err(RecvTimeoutError::Timeout)) {
+            if !matches!(cancelled.recv_timeout(wait), Err(RecvTimeoutError::Timeout)) {
                 return;
+            }
+            wait = hidout::REOPEN;
+            if out.active() {
+                continue;
+            }
+            let may = hidout::claim().may_try(Instant::now());
+            let attached = may && hidout::open().is_ok_and(|d| switch(&engine, &stop, &sink, &out, d));
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let mut claim = hidout::claim();
+            let now = Instant::now();
+            if attached {
+                claim.attached(now);
+            } else {
+                if may {
+                    claim.failed(now);
+                }
+                wait = claim.wait(now);
+            }
+            drop(claim);
+            let first = out.trying();
+            out.tried();
+            if attached || first {
+                sink(Output::KeyboardDriver);
             }
         }
     });
@@ -251,19 +269,20 @@ fn open_keyboard(engine: Arc<Mutex<Engine>>, stop: Arc<AtomicBool>, sink: Sink, 
 }
 
 /// Moves typing to `device`. Keys held now went down through `SendInput`, which the driver
-/// cannot release, so they go up first.
+/// cannot release, so they go up there and down again through the driver: a held key stays held.
 fn switch(engine: &Mutex<Engine>, stop: &AtomicBool, sink: &Sink, out: &Out, device: Box<dyn hidout::Device>) -> bool {
     let mut way = out.lock();
-    let released = {
+    {
         let mut e = lock(engine);
         if stop.load(Ordering::SeqCst) {
             return false;
         }
-        e.set_repeat(false);
-        e.release_outputs()
-    };
-    emit(&released, sink, &mut way, None);
-    way.attach(device)
+        e.set_repeat(false, Instant::now());
+    }
+    let Some(held) = way.hand_over(device) else { return false };
+    send_input(&hidout::released(&held));
+    emit(&held, sink, &mut way, None);
+    true
 }
 
 fn feed_depth(r: DepthReport, gamepad: Arc<Mutex<crate::gamepad::Runtime>>) -> impl Fn(&mut Engine, &[u8], Instant) -> Vec<Output> {
@@ -303,7 +322,7 @@ fn read(dev: &HidDevice, engine: &Mutex<Engine>, stop: &AtomicBool, sink: &Sink,
 /// One turn of a reader: the report, which may be empty, then whatever falls due.
 fn pass(e: &mut Engine, driver: bool, feed: &Feed, report: &[u8], now: Instant) -> Vec<Output> {
     // Windows repeats a real keyboard's keys itself.
-    e.set_repeat(!driver);
+    e.set_repeat(!driver, now);
     let mut out = if report.is_empty() { Vec::new() } else { feed(e, report, now) };
     out.extend(e.tick(now));
     out
