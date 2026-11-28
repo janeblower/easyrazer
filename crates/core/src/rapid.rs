@@ -291,12 +291,14 @@ pub struct Engine {
     game: bool,
     /// Held keys of each `cfg.snap` group, oldest press first.
     order: Vec<Vec<u8>>,
+    /// Off when keys go out as a real keyboard: Windows repeats them itself.
+    repeats: bool,
 }
 
 impl Engine {
     pub fn new(cfg: Config) -> Self {
         let order = vec![Vec::new(); cfg.snap.len()];
-        Self { cfg, keys: [KeyState::default(); 256], held: Vec::new(), repeat: None, plays: Vec::new(), lead: None, shown: (0, false), game: false, order }
+        Self { cfg, keys: [KeyState::default(); 256], held: Vec::new(), repeat: None, plays: Vec::new(), lead: None, shown: (0, false), game: false, order, repeats: true }
     }
 
     pub fn set_config(&mut self, cfg: Config) {
@@ -304,6 +306,14 @@ impl Engine {
             self.order = cfg.snap.iter().map(|g| g.keys.iter().copied().filter(|&k| self.keys[k as usize].down && !self.keys[k as usize].fn_layer).collect()).collect();
         }
         self.cfg = cfg;
+    }
+
+    /// Turns the engine's own key repeat on or off; off also drops a pending repeat.
+    pub fn set_repeat(&mut self, on: bool) {
+        self.repeats = on;
+        if !on {
+            self.repeat = None;
+        }
     }
 
     pub fn feed_depth(&mut self, depth: &[u8; 256], now: Instant) -> Vec<Output> {
@@ -441,7 +451,7 @@ impl Engine {
         k.sent = Some(action);
         press(action, out);
         match action {
-            Action::Key { .. } => self.repeat = Some((key, now + self.cfg.repeat_delay)),
+            Action::Key { .. } if self.repeats => self.repeat = Some((key, now + self.cfg.repeat_delay)),
             Action::Macro { id, mode, count } => self.start(key, id, mode, count, now),
             _ => {}
         }
@@ -779,6 +789,22 @@ mod tests {
         assert_eq!(e.feed_depth(&depth(&[]), t + Duration::from_millis(540)), [key(A, false)]);
         assert!(e.tick(t + Duration::from_secs(2)).is_empty());
         assert_eq!(e.deadline(), None);
+    }
+
+    #[test]
+    fn no_autorepeat_while_repeat_is_off() {
+        let (mut e, t) = (engine(), Instant::now());
+        e.feed_depth(&depth(&[(A, 150)]), t);
+        e.set_repeat(false);
+        assert_eq!(e.deadline(), None);
+        assert!(e.tick(t + Duration::from_secs(2)).is_empty());
+        e.feed_depth(&depth(&[]), t + Duration::from_secs(3));
+        assert_eq!(e.feed_depth(&depth(&[(A, 150)]), t + Duration::from_secs(4)), [key(A, true)]);
+        assert!(e.tick(t + Duration::from_secs(9)).is_empty());
+        e.set_repeat(true);
+        e.feed_depth(&depth(&[]), t + Duration::from_secs(10));
+        e.feed_depth(&depth(&[(A, 150)]), t + Duration::from_secs(11));
+        assert_eq!(e.tick(t + Duration::from_millis(11_500)), [key(A, true)]);
     }
 
     #[test]
