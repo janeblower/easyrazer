@@ -322,12 +322,12 @@ impl Engine {
     pub fn feed_depth(&mut self, depth: &[u8; 256], now: Instant) -> Vec<Output> {
         let mut out = Vec::new();
         let fn_held = self.held.contains(&RAZER_FN);
-        for id in 1..256 {
+        for (id, &d) in depth.iter().enumerate().skip(1) {
             let k = &mut self.keys[id];
             // A key keeps the layer it went down in until it is up again.
             let fn_layer = if k.down { k.fn_layer } else { fn_held };
             let (act, rt) = if fn_layer { (self.cfg.fn_act[id], None) } else { (self.cfg.act[id], self.cfg.rapid[id]) };
-            let Some(down) = step(k, depth[id], act, rt, self.cfg.margin) else { continue };
+            let Some(down) = step(k, d, act, rt, self.cfg.margin) else { continue };
             k.fn_layer = fn_layer;
             let key = id as u8;
             match self.group(key).filter(|_| !fn_layer) {
