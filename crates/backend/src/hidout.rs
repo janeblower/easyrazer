@@ -3,7 +3,7 @@
 
 use std::io;
 use std::ops::RangeInclusive;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,8 @@ const KEYS: RangeInclusive<u8> = 0x04..=0xE7;
 /// How long a full ring may stay full before the driver counts as stuck: it drains at the rate
 /// Windows reads the keyboard, so a millisecond or two is a hiccup and more is not.
 const FULL_RING_WAIT: Duration = Duration::from_millis(2);
+const FULL_RING_POLL: Duration = Duration::from_micros(100);
+const HIGH_INTEGRITY: u32 = 0x3000;
 
 /// Everything held down, in the driver's terms.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -69,12 +71,20 @@ enum Change {
     Button(u8),
 }
 
-/// The changes since the last report: which way they went and what they touched.
-#[derive(Clone, Copy)]
+/// What a change touches; only changes of one kind and direction share a report.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Modifier,
+    Key,
+    Consumer,
+    Button,
+}
+
+/// The changes since the last report.
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Batch {
     down: bool,
-    modifiers: bool,
-    others: bool,
+    kind: Kind,
 }
 
 struct Planner {
@@ -84,11 +94,17 @@ struct Planner {
 }
 
 impl Planner {
-    /// A report carries no order, so changes that must be seen in order go in separate ones:
-    /// a release before a press (Snap Tap, or a tap within one batch), a modifier before the key
-    /// it modifies on the way down and after it on the way up.
+    /// A report carries no order, and Windows promises none across collections, so changes keep
+    /// the engine's order by going in separate reports unless they are of one kind and
+    /// direction: a release before a press for Snap Tap, a modifier before or after a key as
+    /// the engine sent it.
     fn apply(&mut self, change: Change, down: bool) {
-        let modifier = matches!(change, Change::Key(u) if MODIFIERS.contains(&u));
+        let kind = match change {
+            Change::Key(u) if MODIFIERS.contains(&u) => Kind::Modifier,
+            Change::Key(_) => Kind::Key,
+            Change::Consumer(_) => Kind::Consumer,
+            Change::Button(_) => Kind::Button,
+        };
         let mut next = self.held;
         match change {
             Change::Key(u) => next.set_key(u, down),
@@ -99,14 +115,11 @@ impl Planner {
         if next == self.held {
             return;
         }
-        if let Some(b) = self.pending {
-            let split = b.down != down || if down { !modifier && b.modifiers } else { modifier && b.others };
-            if split {
-                self.flush();
-            }
+        let batch = Batch { down, kind };
+        if self.pending.is_some_and(|b| b != batch) {
+            self.flush();
         }
-        let b = self.pending.get_or_insert(Batch { down, modifiers: false, others: false });
-        if modifier { b.modifiers = true } else { b.others = true }
+        self.pending = Some(batch);
         self.held = next;
     }
 
@@ -176,27 +189,38 @@ pub enum Typed {
     Driver,
     /// No driver: the caller types with `SendInput`.
     Absent,
-    /// The driver failed and was let go; the caller types the batch with `SendInput`.
-    Failed,
+    /// The driver failed and was let go, which released everything it held. The caller presses
+    /// these again, what the engine held before the batch, then types the batch with `SendInput`.
+    Failed(Vec<Output>),
 }
 
 #[derive(Default)]
 struct State {
     device: Option<Box<dyn Device>>,
     held: Report,
+    /// The engine's key and mouse button presses the driver holds.
+    pressed: Vec<Output>,
     closed: bool,
 }
 
 /// The engine's way out to the virtual keyboard, shared by its threads.
-#[derive(Default)]
 pub struct Out {
     state: Mutex<State>,
     active: AtomicBool,
+    trying: AtomicBool,
+}
+
+impl Default for Out {
+    fn default() -> Self {
+        Self { state: Mutex::default(), active: AtomicBool::new(false), trying: AtomicBool::new(true) }
+    }
 }
 
 impl Out {
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    /// Held from working out a batch to sending it, and while switching ways, so a batch goes
+    /// out the way it was worked out for. Taken before the engine's lock, never inside it.
+    pub fn lock(&self) -> Way<'_> {
+        Way { out: self, state: self.state.lock().unwrap_or_else(|e| e.into_inner()) }
     }
 
     /// Keys go out through the driver now.
@@ -204,37 +228,73 @@ impl Out {
         self.active.load(Ordering::Acquire)
     }
 
-    /// Types through `device` from now on, holding nothing; `false` once closed, and the device
-    /// is dropped then.
-    pub fn attach(&self, device: Box<dyn Device>) -> bool {
-        let mut s = self.state();
-        if s.closed {
-            return false;
-        }
-        *s = State { device: Some(device), held: Report::default(), closed: false };
-        self.active.store(true, Ordering::Release);
-        true
+    /// The first try to claim the driver has not ended yet.
+    pub fn trying(&self) -> bool {
+        self.trying.load(Ordering::Acquire)
+    }
+
+    pub fn tried(&self) {
+        self.trying.store(false, Ordering::Release);
     }
 
     /// Lets the driver go, which releases what it held, and refuses any later one.
     pub fn close(&self) {
-        let mut s = self.state();
-        s.closed = true;
-        s.device = None;
+        let mut w = self.lock();
+        *w.state = State { closed: true, ..State::default() };
         self.active.store(false, Ordering::Release);
     }
+}
 
-    pub fn emit(&self, out: &[Output]) -> Typed {
-        let mut s = self.state();
-        let State { device, held, .. } = &mut *s;
+/// The way out while its lock is held.
+pub struct Way<'a> {
+    out: &'a Out,
+    state: MutexGuard<'a, State>,
+}
+
+impl Way<'_> {
+    pub fn active(&self) -> bool {
+        self.state.device.is_some()
+    }
+
+    /// Types through `device` from now on, holding nothing; `false` once closed, and the device
+    /// is dropped then.
+    pub fn attach(&mut self, device: Box<dyn Device>) -> bool {
+        if self.state.closed {
+            return false;
+        }
+        *self.state = State { device: Some(device), ..State::default() };
+        self.out.active.store(true, Ordering::Release);
+        true
+    }
+
+    pub fn emit(&mut self, out: &[Output]) -> Typed {
+        let State { device, held, pressed, .. } = &mut *self.state;
         let Some(d) = device else { return Typed::Absent };
         let steps = plan(held, out);
         if steps.iter().try_for_each(|step| send(d.as_mut(), step)).is_ok() {
+            track(pressed, out);
             return Typed::Driver;
         }
-        s.device = None;
-        self.active.store(false, Ordering::Release);
-        Typed::Failed
+        let before = std::mem::take(pressed);
+        *self.state = State::default();
+        self.out.active.store(false, Ordering::Release);
+        Typed::Failed(before)
+    }
+}
+
+/// Keeps `pressed` to the key and button presses of `out` not released since.
+fn track(pressed: &mut Vec<Output>, out: &[Output]) {
+    for &o in out {
+        let (press, down) = match o {
+            Output::Key { key, down } => (Output::Key { key, down: true }, down),
+            Output::Mouse { button: Mouse::WheelUp | Mouse::WheelDown, .. } => continue,
+            Output::Mouse { button, down } => (Output::Mouse { button, down: true }, down),
+            _ => continue,
+        };
+        pressed.retain(|&p| p != press);
+        if down {
+            pressed.push(press);
+        }
     }
 }
 
@@ -246,10 +306,27 @@ fn send(d: &mut dyn Device, step: &Step) -> io::Result<()> {
             Step::Wheel(n) => d.wheel(n),
         };
         match r {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < give_up => std::thread::yield_now(),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < give_up => std::thread::sleep(FULL_RING_POLL),
             r => return r,
         }
     }
+}
+
+/// The process may claim the keyboard: it runs elevated or as SYSTEM.
+pub fn elevated() -> bool {
+    crate::sys::integrity(crate::sys::current_process()).is_some_and(|l| l >= HIGH_INTEGRITY)
+}
+
+/// The keyboard is installed and running and this process may claim it, so keys will reach
+/// elevated windows too.
+#[cfg(feature = "keyboard")]
+pub fn usable() -> bool {
+    elevated() && matches!(hidshim::Keyboard::status(), Ok(hidshim::Status::Ready))
+}
+
+#[cfg(not(feature = "keyboard"))]
+pub fn usable() -> bool {
+    false
 }
 
 /// Claims hidshim's keyboard; blocks for up to 5 seconds, and needs SYSTEM or administrator.
@@ -352,6 +429,21 @@ mod tests {
     }
 
     #[test]
+    fn a_modifier_after_its_key_stays_after_it() {
+        let mut held = Report::default();
+        assert_eq!(reports(&plan(&mut held, &[key(A, true), key(L_CTRL, true)])), [vec![U_A], vec![U_A, U_CTRL]]);
+        assert_eq!(reports(&plan(&mut held, &[key(L_CTRL, false), key(A, false)])), [vec![U_A], vec![]]);
+    }
+
+    #[test]
+    fn keys_and_mouse_buttons_go_in_separate_reports() {
+        let mut held = Report::default();
+        let steps = plan(&mut held, &[key(A, true), Output::Mouse { button: Mouse::Left, down: true }]);
+        assert_eq!(steps.len(), 2);
+        assert_eq!(held.buttons, 0x01);
+    }
+
+    #[test]
     fn tap_within_a_batch_is_seen() {
         let mut held = Report::default();
         assert_eq!(reports(&plan(&mut held, &[key(A, true), key(A, false)])), [vec![U_A], vec![]]);
@@ -427,54 +519,88 @@ mod tests {
     #[test]
     fn without_a_driver_the_caller_types() {
         let out = Out::default();
-        assert_eq!(out.emit(&[key(A, true)]), Typed::Absent);
+        assert_eq!(out.lock().emit(&[key(A, true)]), Typed::Absent);
         assert!(!out.active());
     }
 
     #[test]
     fn a_driver_gets_the_reports_in_order() {
         let (out, fake) = (Out::default(), Fake::default());
-        assert!(out.attach(Box::new(fake.clone())));
+        assert!(out.lock().attach(Box::new(fake.clone())));
         assert!(out.active());
-        assert_eq!(out.emit(&[key(A, true)]), Typed::Driver);
-        assert_eq!(out.emit(&[key(A, false), key(D, true)]), Typed::Driver);
+        assert_eq!(out.lock().emit(&[key(A, true)]), Typed::Driver);
+        assert_eq!(out.lock().emit(&[key(A, false), key(D, true)]), Typed::Driver);
         assert_eq!(reports(&fake.sent.lock().unwrap()), [vec![U_A], vec![], vec![U_D]]);
     }
 
     #[test]
     fn a_full_ring_is_retried() {
         let (out, fake) = (Out::default(), Fake::default());
-        fake.errors.lock().unwrap().extend([io::ErrorKind::WouldBlock; 3]);
-        out.attach(Box::new(fake.clone()));
-        assert_eq!(out.emit(&[key(A, true)]), Typed::Driver);
+        fake.errors.lock().unwrap().push(io::ErrorKind::WouldBlock);
+        out.lock().attach(Box::new(fake.clone()));
+        assert_eq!(out.lock().emit(&[key(A, true)]), Typed::Driver);
         assert_eq!(fake.sent.lock().unwrap().len(), 1);
     }
 
     #[test]
-    fn a_failed_driver_is_let_go() {
+    fn a_stuck_ring_lets_the_driver_go() {
         let (out, fake) = (Out::default(), Fake::default());
-        fake.errors.lock().unwrap().push(io::ErrorKind::NotConnected);
-        out.attach(Box::new(fake.clone()));
-        assert_eq!(out.emit(&[key(A, true)]), Typed::Failed);
+        fake.errors.lock().unwrap().extend([io::ErrorKind::WouldBlock; 1000]);
+        out.lock().attach(Box::new(fake.clone()));
+        assert_eq!(out.lock().emit(&[key(A, true)]), Typed::Failed(vec![]));
         assert!(!out.active());
-        assert_eq!(out.emit(&[key(A, false)]), Typed::Absent);
+    }
+
+    #[test]
+    fn a_failed_driver_hands_back_what_the_engine_held() {
+        let (out, fake) = (Out::default(), Fake::default());
+        out.lock().attach(Box::new(fake.clone()));
+        let back = Output::Mouse { button: Mouse::Back, down: true };
+        out.lock().emit(&[key(A, true), key(D, true), back, key(A, false)]);
+        fake.errors.lock().unwrap().push(io::ErrorKind::NotConnected);
+        assert_eq!(out.lock().emit(&[key(L_CTRL, true)]), Typed::Failed(vec![key(D, true), back]));
+        assert!(!out.active());
+        assert_eq!(out.lock().emit(&[key(D, false)]), Typed::Absent);
     }
 
     #[test]
     fn a_closed_way_out_refuses_a_driver() {
         let out = Out::default();
         out.close();
-        assert!(!out.attach(Box::new(Fake::default())));
+        assert!(!out.lock().attach(Box::new(Fake::default())));
         assert!(!out.active());
     }
 
     #[test]
     fn a_new_driver_starts_with_nothing_held() {
         let (out, first, second) = (Out::default(), Fake::default(), Fake::default());
-        out.attach(Box::new(first));
-        out.emit(&[key(A, true)]);
-        out.attach(Box::new(second.clone()));
-        out.emit(&[key(D, true)]);
+        out.lock().attach(Box::new(first));
+        out.lock().emit(&[key(A, true)]);
+        out.lock().attach(Box::new(second.clone()));
+        out.lock().emit(&[key(D, true)]);
         assert_eq!(reports(&second.sent.lock().unwrap()), [vec![U_D]]);
+    }
+
+    /// A batch worked out for `SendInput` goes out through `SendInput` even when the driver is
+    /// claimed meanwhile: the switch waits for the lock the batch holds.
+    #[test]
+    fn a_switch_waits_for_the_batch_in_flight() {
+        let (out, fake) = (Arc::new(Out::default()), Fake::default());
+        let mut way = out.lock();
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let switch = std::thread::spawn({
+            let (out, fake, started) = (out.clone(), fake.clone(), started.clone());
+            move || {
+                started.wait();
+                out.lock().attach(Box::new(fake))
+            }
+        });
+        started.wait();
+        assert!(!way.active());
+        assert_eq!(way.emit(&[key(A, true)]), Typed::Absent);
+        drop(way);
+        assert!(switch.join().unwrap());
+        assert_eq!(out.lock().emit(&[key(D, true)]), Typed::Driver);
+        assert_eq!(reports(&fake.sent.lock().unwrap()), [vec![U_D]]);
     }
 }
