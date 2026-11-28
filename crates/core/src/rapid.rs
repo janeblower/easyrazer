@@ -146,6 +146,9 @@ pub enum Output {
     ToggleGamepad,
     /// Snap Tap turned on or off.
     SnapTap(bool),
+    /// Keys go out through the virtual HID keyboard, or through `SendInput`; the app's engine
+    /// thread reports it, the engine itself never does.
+    KeyboardDriver(bool),
     /// The first key still pressed, for the UI: the key (0 when none is), its depth, how far it
     /// moved since its last extreme — what Rapid Trigger measures — and whether it is down.
     Depth { key: u8, depth: u8, travel: u8, down: bool },

@@ -19,6 +19,8 @@ open = { version = "5.3.3", features = ["shellexecute-on-windows"] }
 razer-core = { path = "../core", features = ["hid", "fake"] }
 
 [features]
-default = ["gamepad"]
+default = ["gamepad", "keyboard"]
 # The virtual gamepad and its hidshim driver.
 gamepad = ["dep:hidshim"]
+# Typing through hidshim's virtual keyboard instead of SendInput, where it can be opened.
+keyboard = ["dep:hidshim"]

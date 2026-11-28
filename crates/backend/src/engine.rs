@@ -1,4 +1,5 @@
-//! The key engine on Windows: reads depth and Razer reports, types with `SendInput`.
+//! The key engine on Windows: reads depth and Razer reports, types through hidshim's virtual
+//! keyboard where it can open it and with `SendInput` otherwise.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +22,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{WHEEL_DELTA, XBUTTON1, XBUTTON2};
 
+use crate::hidout::{self, Out, Typed};
 use crate::sys;
 
 use crate::wheel::Wheel;
@@ -40,6 +42,7 @@ pub struct EngineHandle {
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     sink: Sink,
+    out: Arc<Out>,
     _wheel: Wheel,
     _timer: sys::TimerResolution,
     gamepad: Arc<Mutex<crate::gamepad::Runtime>>,
@@ -114,25 +117,27 @@ impl EngineHandle {
         let timer = sys::TimerResolution::acquire();
         let engine = Arc::new(Mutex::new(Engine::new(cfg)));
         let stop = Arc::new(AtomicBool::new(false));
+        let out = Arc::new(Out::default());
         let spawn = |dev: HidDevice, feed: Feed| {
-            let (engine, stop, sink, gamepad) = (engine.clone(), stop.clone(), sink.clone(), gamepad.clone());
+            let (engine, stop, sink, gamepad, out) = (engine.clone(), stop.clone(), sink.clone(), gamepad.clone(), out.clone());
             std::thread::spawn(move || {
                 let _boost = sys::ThreadBoost::apply();
-                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| read(&dev, &engine, &stop, &sink, feed)));
+                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| read(&dev, &engine, &stop, &sink, &out, feed)));
                 // Not stopped by its owner: the watcher replaces the engine.
                 if !stop.swap(true, Ordering::SeqCst) {
                     crate::wake::wake();
                 }
-                let out = {
+                let released = {
                     let mut e = lock(&engine);
                     gamepad.lock().unwrap_or_else(|e| e.into_inner()).neutral();
                     e.release_all()
                 };
-                emit(&out, &sink);
+                emit(&released, &sink, &out, None);
             })
         };
         let threads = vec![spawn(depth, Box::new(feed_depth(report.clone(), gamepad.clone()))), spawn(razer, Box::new(feed_razer))];
-        Ok(Self { engine, stop, threads, sink, _wheel: Wheel::start(unit), _timer: timer, gamepad })
+        open_keyboard(engine.clone(), stop.clone(), sink.clone(), out.clone());
+        Ok(Self { engine, stop, threads, sink, out, _wheel: Wheel::start(unit), _timer: timer, gamepad })
     }
 
     /// Stops typing and releases the held keys now; the readers exit only after their current read.
@@ -144,14 +149,14 @@ impl EngineHandle {
             self.gamepad.lock().unwrap_or_else(|e| e.into_inner()).neutral();
             e.release_all()
         };
-        emit(&out, &self.sink);
+        emit(&out, &self.sink, &self.out, None);
     }
 
     pub fn set_config(&self, mut cfg: Config, profile: u32, config: crate::gamepad::Config, request: bool) {
         let mut e = lock(&self.engine);
         let mut gamepad = self.gamepad.lock().unwrap_or_else(|e| e.into_inner());
         if gamepad.config != config || gamepad.profile != profile || (config.enabled && request) {
-            emit(&e.release_outputs(), &self.sink);
+            emit(&e.release_outputs(), &self.sink, &self.out, None);
         }
         gamepad.configure(profile, config, request);
         gamepad.config.configure(&mut cfg);
@@ -160,6 +165,11 @@ impl EngineHandle {
 
     pub fn gamepad_input(&self) -> crate::gamepad::Input {
         self.gamepad.lock().unwrap_or_else(|e| e.into_inner()).input()
+    }
+
+    /// Keys go out through the virtual keyboard: they reach the secure desktop and elevated windows.
+    pub fn driver(&self) -> bool {
+        self.out.active()
     }
 
     /// `false` once a reader lost the keyboard; the handle is then replaced.
@@ -174,7 +184,26 @@ impl Drop for EngineHandle {
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
+        self.out.close();
     }
+}
+
+/// Claims the virtual keyboard off the caller's thread, since that blocks for up to 5 seconds.
+/// Without administrator rights or the driver it fails, and `SendInput` keeps typing.
+fn open_keyboard(engine: Arc<Mutex<Engine>>, stop: Arc<AtomicBool>, sink: Sink, out: Arc<Out>) {
+    std::thread::spawn(move || {
+        let Ok(device) = hidout::open() else { return sink(Output::KeyboardDriver(false)) };
+        let attached = {
+            let mut e = lock(&engine);
+            // Keys held now went down through SendInput, so the driver could not release them.
+            !stop.load(Ordering::SeqCst) && {
+                emit(&e.release_outputs(), &sink, &out, None);
+                e.set_repeat(false);
+                out.attach(device)
+            }
+        };
+        sink(Output::KeyboardDriver(attached));
+    });
 }
 
 fn feed_depth(r: DepthReport, gamepad: Arc<Mutex<crate::gamepad::Runtime>>) -> impl Fn(&mut Engine, &[u8], Instant) -> Vec<Output> {
@@ -191,7 +220,7 @@ fn feed_razer(e: &mut Engine, report: &[u8], _: Instant) -> Vec<Output> {
     rapid::parse_razer(report).map_or_else(Vec::new, |c| e.feed_razer(&c))
 }
 
-fn read(dev: &HidDevice, engine: &Mutex<Engine>, stop: &AtomicBool, sink: &Sink, feed: Feed) {
+fn read(dev: &HidDevice, engine: &Mutex<Engine>, stop: &AtomicBool, sink: &Sink, way: &Out, feed: Feed) {
     let mut buf = [0u8; 64];
     while !stop.load(Ordering::SeqCst) {
         let wait = lock(engine).deadline().map_or(POLL, |d| d.saturating_duration_since(Instant::now()).min(POLL));
@@ -204,17 +233,46 @@ fn read(dev: &HidDevice, engine: &Mutex<Engine>, stop: &AtomicBool, sink: &Sink,
             if stop.load(Ordering::SeqCst) {
                 return;
             }
-            let mut out = if n > 0 { feed(&mut e, &buf[..n], now) } else { Vec::new() };
-            out.extend(e.tick(now));
-            out
+            pass(&mut e, way, &feed, &buf[..n], now)
         };
-        emit(&out, sink);
+        emit(&out, sink, way, Some(now));
     }
 }
 
-fn emit(out: &[Output], sink: &Sink) {
+/// One turn of a reader: the report, which may be empty, then whatever falls due.
+fn pass(e: &mut Engine, way: &Out, feed: &Feed, report: &[u8], now: Instant) -> Vec<Output> {
+    // Windows repeats a real keyboard's keys itself.
+    e.set_repeat(!way.active());
+    let mut out = if report.is_empty() { Vec::new() } else { feed(e, report, now) };
+    out.extend(e.tick(now));
+    out
+}
+
+/// `read` is when the report behind `out` arrived, for the timing trace.
+fn emit(out: &[Output], sink: &Sink, way: &Out, read: Option<Instant>) {
     #[cfg(debug_assertions)]
     sys::trace_emit(out.len());
+    let typed = way.emit(out);
+    if typed != Typed::Driver {
+        send_input(out);
+    }
+    #[cfg(debug_assertions)]
+    if let Some(t) = read.filter(|_| out.iter().any(|o| matches!(o, Output::Key { .. } | Output::Mouse { .. } | Output::Media(_)))) {
+        sys::trace_latency(typed == Typed::Driver, t);
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = read;
+    if typed == Typed::Failed {
+        sink(Output::KeyboardDriver(false));
+    }
+    for &o in out {
+        if !matches!(o, Output::Key { .. } | Output::Mouse { .. } | Output::Media(_)) {
+            sink(o);
+        }
+    }
+}
+
+fn send_input(out: &[Output]) {
     let mut inputs = Vec::new();
     for &o in out {
         match o {
@@ -235,11 +293,6 @@ fn emit(out: &[Output], sink: &Sink) {
             let up = |vk| keyboard(KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, time: 0, dwExtraInfo: 0 });
             send(&win.into_iter().map(up).collect::<Vec<_>>());
             sys::lock_workstation();
-        }
-    }
-    for &o in out {
-        if !matches!(o, Output::Key { .. } | Output::Mouse { .. } | Output::Media(_)) {
-            sink(o);
         }
     }
 }
@@ -406,6 +459,59 @@ mod tests {
                 assert!(scancode(k.key).is_some() || k.key == PAUSE, "fwID {} {}", k.key, k.label);
             }
         }
+    }
+
+    struct NullDevice;
+
+    impl hidout::Device for NullDevice {
+        fn submit(&mut self, _: &hidout::Report) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn wheel(&mut self, _: i8) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn engine() -> Engine {
+        Engine::new(Config {
+            act: [100; 256],
+            fn_act: [100; 256],
+            rapid: [None; 256],
+            bind: [None; 256],
+            fn_bind: [None; 256],
+            repeat_delay: Duration::from_millis(500),
+            repeat_interval: Duration::from_millis(33),
+            macros: std::collections::BTreeMap::new(),
+            snap: Vec::new(),
+            snap_on: false,
+            margin: 12,
+        })
+    }
+
+    /// Any report presses A; an empty one only ticks.
+    fn press_a() -> Feed {
+        Box::new(|e, _, now| {
+            let mut d = [0u8; 256];
+            d[A as usize] = 150;
+            e.feed_depth(&d, now)
+        })
+    }
+
+    const A: u8 = 31;
+
+    #[test]
+    fn engine_repeats_only_without_the_driver() {
+        let (feed, t) = (press_a(), Instant::now());
+        let (mut e, way) = (engine(), Out::default());
+        assert_eq!(pass(&mut e, &way, &feed, &[1], t), [Output::Key { key: A, down: true }]);
+        assert_eq!(pass(&mut e, &way, &feed, &[], t + Duration::from_millis(600)), [Output::Key { key: A, down: true }]);
+
+        let (mut e, way) = (engine(), Out::default());
+        way.attach(Box::new(NullDevice));
+        assert_eq!(pass(&mut e, &way, &feed, &[1], t), [Output::Key { key: A, down: true }]);
+        assert_eq!(e.deadline(), None);
+        assert!(pass(&mut e, &way, &feed, &[], t + Duration::from_secs(2)).is_empty());
     }
 
     #[test]

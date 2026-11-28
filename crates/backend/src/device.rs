@@ -1066,13 +1066,26 @@ impl Device {
         }
     }
 
+    /// The engine began or stopped typing through the virtual keyboard, which is not blocked.
+    pub fn keyboard_driver_changed(&mut self) {
+        if self.blocked {
+            self.sync_engine();
+        }
+    }
+
+    /// Typed keys would be dropped: the focused window refuses `SendInput` and no virtual keyboard
+    /// types instead.
+    fn input_blocked(&self) -> bool {
+        self.blocked && !self.engine.as_ref().is_some_and(|e| e.alive() && e.driver())
+    }
+
     /// Runs the engine, and driver mode with it, while the app is in driver mode, Synapse is away
     /// and injected keys reach the focused window.
     fn sync_engine(&mut self) {
         if self.engine.as_ref().is_some_and(|e| !e.alive()) {
             self.engine = None;
         }
-        if self.synapse || self.blocked || !self.data().driver_mode || !self.may_write() {
+        if self.synapse || self.input_blocked() || !self.data().driver_mode || !self.may_write() {
             self.stop_engine();
             return;
         }

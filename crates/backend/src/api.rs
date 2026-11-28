@@ -39,6 +39,9 @@ pub enum Event {
     LanguageChanged,
     SnapTap { id: String, on: bool },
     GamepadEnabled { id: String, profile: u32, enabled: bool },
+    /// The engine types through the virtual keyboard (`true`) or `SendInput`, after it started or
+    /// the driver failed.
+    KeyboardDriver { id: String, active: bool },
     Error(String),
 }
 
@@ -718,6 +721,10 @@ impl Backend {
         match o {
             Output::Brightness(step) => lock(&d).step_brightness(step > 0),
             Output::Sleep => engine::sleep(),
+            Output::KeyboardDriver(active) => {
+                lock(&d).keyboard_driver_changed();
+                self.emit(Event::KeyboardDriver { id: id.to_string(), active });
+            }
             Output::NextProfile => {
                 lock(&d).next_profile();
                 let synapse = self.synapse();
