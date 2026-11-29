@@ -1,9 +1,10 @@
 //! The EasyRazer tray helper: the part of the app that has to live in the user's session. The
 //! service owns the keyboards and the engine; this process shows the tray icon, watches the
-//! keyboards' wheel and the focused window for it, and types where the service asks it to.
+//! keyboards' wheel for it, and types where the service asks it to.
 //!
-//! It is never trusted with more than that: it reports wheel turns and focus, and the service
-//! types nothing it asks for.
+//! It is never trusted with more than that: it reports wheel turns and the key repeat, and the
+//! service types nothing it asks for. Whether the focused window may be typed into the service
+//! learns from its own SYSTEM watcher, which no process of the user can get into.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![deny(unsafe_code)]

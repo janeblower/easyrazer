@@ -303,7 +303,22 @@ pub(crate) fn spawn_in(
         .collect();
     let block = block(&environment(&user_vars, &machine));
     let dir = exe.parent().unwrap_or(Path::new("."));
-    sys::spawn_as(token, exe, command_line, &block, dir)
+    sys::spawn_as(token, exe, command_line, &block, dir, false)
+        .map_err(|e| format!("cannot start {}: {e}", exe.display()))
+}
+
+/// Starts `exe`, a console program, with `command_line` as SYSTEM in `session`, with no window
+/// and only the machine's own variables: nothing the session's user could set reaches it.
+pub(crate) fn spawn_system(exe: &Path, session: u32, command_line: &str) -> Result<Child, String> {
+    let token = sys::system_token_in(session)
+        .map_err(|e| format!("no SYSTEM token for session {session}: {e}"))?;
+    let lossy = |s: std::ffi::OsString| s.to_string_lossy().into_owned();
+    let machine: Vec<_> = std::env::vars_os()
+        .map(|(n, v)| (lossy(n), lossy(v)))
+        .collect();
+    let block = block(&environment(&[], &machine));
+    let dir = exe.parent().unwrap_or(Path::new("."));
+    sys::spawn_as(&token, exe, command_line, &block, dir, true)
         .map_err(|e| format!("cannot start {}: {e}", exe.display()))
 }
 

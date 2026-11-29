@@ -74,6 +74,8 @@ pub enum Role {
     Window,
     Tray,
     Launcher,
+    /// The SYSTEM process the service starts in a user's session to watch the foreground.
+    Watcher,
 }
 
 /// What a client may do, from the integrity level of its token, never from its `Role`.
@@ -113,7 +115,7 @@ pub enum ClientMsg {
         depth: bool,
         hid_log: bool,
     },
-    /// From the tray helper; never answered.
+    /// From the tray helper or the watcher; never answered.
     Helper(Helper),
 }
 
@@ -197,8 +199,9 @@ impl Event {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Helper {
-    /// Whether keys typed with `SendInput` into the focused window would be lost.
-    Focus { blocked: bool },
+    /// From the watcher, on every change and twice a second: whether a secure desktop is up,
+    /// and whether the foreground window is a process above the session user's level.
+    Desktop { secure: bool, elevated: bool },
     /// Notches the keyboard `unit` turned its wheel, up when positive.
     Wheel { unit: u64, notches: i8 },
     /// The user's keyboard repeat setting, as `SystemParametersInfo` gives it: delay 0..=3 and

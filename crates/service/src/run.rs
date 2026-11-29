@@ -5,6 +5,7 @@ use crate::desktop::Desktop;
 use crate::hub::Pump;
 use crate::launch::Launcher;
 use crate::tray::Trays;
+use crate::watch::Watchers;
 use crate::update::{self, Updater};
 use easyrazer_api::{PIPE_NAME, SERVICE_NAME, Server};
 use easyrazer_backend::serve::{Service, Shell};
@@ -166,18 +167,29 @@ fn shell(launcher: &Arc<Launcher>, trays: Option<Arc<Trays>>, updater: Arc<Updat
     }
 }
 
-/// A session notice, as it concerns the tray helpers: a user who logs on gets one, one who
-/// leaves loses it, and the console or the desktop may have changed under the running ones.
-fn trays_changed(trays: &Arc<Trays>, session: u32, change: &SessionChangeParam, ended: bool) {
+/// A session notice, as it concerns the tray helpers and watchers: a user who logs on gets
+/// them, one who leaves loses them, and the console or the desktop may have changed under the
+/// running ones.
+fn trays_changed(
+    trays: &Arc<Trays>,
+    watchers: &Arc<Watchers>,
+    session: u32,
+    change: &SessionChangeParam,
+    ended: bool,
+) {
     if ended {
+        watchers.forget(session);
         trays.forget(session);
     }
     if matches!(
         change.reason,
         SessionChangeReason::SessionLogon | SessionChangeReason::ConsoleConnect
     ) {
-        let trays = trays.clone();
-        std::thread::spawn(move || trays.start_for(session));
+        let (trays, watchers) = (trays.clone(), watchers.clone());
+        std::thread::spawn(move || {
+            watchers.start_for(session);
+            trays.start_for(session);
+        });
     }
     trays.refresh();
 }
@@ -266,7 +278,10 @@ fn serve(
     let exe = std::env::current_exe()?;
     let launcher = Arc::new(Launcher::new(&exe));
     // A console run is in a user's session and types and watches the wheel itself.
-    let trays = (!console).then(|| Trays::new(&exe, backend.clone(), live.clone()));
+    let watchers = (!console).then(|| Arc::new(Watchers::new(&exe)));
+    let trays = watchers
+        .as_ref()
+        .map(|w| Trays::new(&exe, backend.clone(), live.clone(), w.clone()));
     let sees = live.clone();
     let service = Service::new(
         backend.clone(),
@@ -282,7 +297,13 @@ fn serve(
     if let Some(trays) = &trays {
         trays.attach(Arc::downgrade(&server));
         let all = trays.clone();
-        std::thread::spawn(move || all.start_all());
+        let watching = watchers.clone();
+        std::thread::spawn(move || {
+            if let Some(watchers) = watching {
+                watchers.start_all();
+            }
+            all.start_all();
+        });
     }
     let pump = Pump::start(events, Arc::downgrade(&server), live.clone()).inspect_err(|e| {
         error!("cannot start the event hub: {e}");
@@ -301,8 +322,8 @@ fn serve(
                     launcher.forget(session);
                 }
                 park(&backend, outcome.parked);
-                if let Some(trays) = &trays {
-                    trays_changed(trays, session, &change, outcome.ended);
+                if let (Some(trays), Some(watchers)) = (&trays, &watchers) {
+                    trays_changed(trays, watchers, session, &change, outcome.ended);
                 }
             }
             Control::Power(event) => info!("power: {event:?}"),
@@ -312,6 +333,9 @@ fn serve(
     stopping();
     if let Some(trays) = &trays {
         trays.quit_all();
+    }
+    if let Some(watchers) = &watchers {
+        watchers.quit_all();
     }
     drop(pump);
     drop(server);

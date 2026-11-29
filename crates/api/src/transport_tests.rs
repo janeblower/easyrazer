@@ -541,7 +541,10 @@ fn helper_messages_reach_the_handler_with_the_senders_level() {
         return;
     }
     let (medium, _) = as_level(0x2000, || Client::connect(options(&name))).unwrap();
-    medium.helper(Helper::Focus { blocked: true });
+    medium.helper(Helper::Desktop {
+        secure: false,
+        elevated: true,
+    });
     medium.helper(Helper::Wheel {
         unit: 3,
         notches: -2,
@@ -551,7 +554,13 @@ fn helper_messages_reach_the_handler_with_the_senders_level() {
         (seen.len() == 2).then_some(seen)
     });
     assert_eq!(seen[0].0.level, Level::Medium);
-    assert_eq!(seen[0].1, Helper::Focus { blocked: true });
+    assert_eq!(
+        seen[0].1,
+        Helper::Desktop {
+            secure: false,
+            elevated: true
+        }
+    );
     assert_eq!(
         seen[1].1,
         Helper::Wheel {

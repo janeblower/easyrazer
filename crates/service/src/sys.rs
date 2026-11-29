@@ -1,8 +1,10 @@
 //! Win32 calls the service makes outside the pipe; the only module of the crate allowed to
 //! use `unsafe`.
 
+mod observe;
 mod process;
 
+pub use observe::*;
 pub use process::*;
 
 use std::ffi::OsString;
@@ -39,7 +41,7 @@ use windows_sys::Win32::UI::Shell::{
     FOLDERID_ProgramData, FOLDERID_ProgramFiles, SHGetKnownFolderPath,
 };
 
-const SYSTEM: &str = "S-1-5-18";
+pub const SYSTEM: &str = "S-1-5-18";
 const ADMINISTRATORS: &str = "S-1-5-32-544";
 const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;

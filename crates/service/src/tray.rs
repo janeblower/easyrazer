@@ -7,12 +7,13 @@
 //!
 //! The helper is as little trusted as any Medium process of the user. The service knows its own
 //! child by PID, listens to nobody else, and takes from it nothing that types: it learns the
-//! wheel notches of a keyboard, whether the focused window takes injected keys, and the user's
-//! key repeat. What it types, the service decides.
+//! wheel notches of a keyboard and the user's key repeat. What it types, the service decides,
+//! and whether the focused window may be typed into it learns from its watcher (`watch.rs`).
 
 use crate::desktop::Desktop;
 use crate::launch::{allowed, same_file, spawn_in};
 use crate::sys::{self, Child};
+use crate::watch::Watchers;
 use easyrazer_api::dto::UnitInfo;
 use easyrazer_api::{Helper, Peer, Role, Server, TrayCmd};
 use easyrazer_backend::Backend;
@@ -53,8 +54,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What one helper told, kept until its connection ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Report {
-    /// Typed keys would be lost in the focused window.
-    blocked: bool,
     repeat: Option<(u8, u8)>,
 }
 
@@ -89,13 +88,13 @@ impl Bucket {
 
 /// How long to wait before starting a helper that died again.
 #[derive(Debug, Default, Clone, Copy)]
-struct Backoff {
+pub(crate) struct Backoff {
     delay: Duration,
 }
 
 impl Backoff {
     /// The wait after a helper that lived `lived`.
-    fn after(&mut self, lived: Duration) -> Duration {
+    pub(crate) fn after(&mut self, lived: Duration) -> Duration {
         self.delay = if lived >= STABLE || self.delay.is_zero() {
             RESTART_FIRST
         } else {
@@ -151,12 +150,23 @@ impl Slot {
     }
 }
 
-/// Whether typed keys would be lost: until the console's helper has said they would not be,
-/// or while the secure desktop is up, which the helper cannot be trusted to report.
-fn blocked(report: Option<Report>, secure: impl FnOnce() -> bool) -> bool {
-    match report {
-        Some(report) => report.blocked || secure(),
-        None => true,
+/// What the engine may type, and how.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Modes {
+    /// Each key types only itself, on any path.
+    plain: bool,
+    /// Typing through the helper would be lost or unsafe: without a virtual keyboard the
+    /// firmware types.
+    blocked: bool,
+}
+
+/// In a privileged context the virtual keyboard types plainly and the helper not at all: its
+/// `SendInput` would not reach there, and it would learn what is typed. Without a helper of
+/// the console nobody types for the engine but the virtual keyboard.
+fn modes(privileged: bool, helper: bool) -> Modes {
+    Modes {
+        plain: privileged,
+        blocked: privileged || !helper,
     }
 }
 
@@ -179,6 +189,7 @@ pub struct Trays {
     exe: Option<PathBuf>,
     backend: Arc<Backend>,
     desktop: Arc<Desktop>,
+    watchers: Arc<Watchers>,
     slots: Mutex<HashMap<u32, Slot>>,
     reports: Mutex<HashMap<u32, Report>>,
     /// The helper that was last given the wheel units: the console's, once it has reported.
@@ -189,8 +200,8 @@ pub struct Trays {
     typing: Mutex<Typing>,
     /// The service is stopping: helpers that end are not started again.
     stopping: AtomicBool,
-    /// What `Backend::set_input_blocked` was last given.
-    blocked: Mutex<bool>,
+    /// What `Backend::set_plain` and `set_input_blocked` were last given.
+    modes: Mutex<Modes>,
     server: OnceLock<Weak<Server>>,
 }
 
@@ -198,7 +209,12 @@ impl Trays {
     /// The helper is the program next to `service_exe`, which only administrators can replace;
     /// that is checked here, and helpers still running from an earlier service are ended: the new
     /// service starts its own, which it knows to be the program it started.
-    pub fn new(service_exe: &Path, backend: Arc<Backend>, desktop: Arc<Desktop>) -> Arc<Self> {
+    pub fn new(
+        service_exe: &Path,
+        backend: Arc<Backend>,
+        desktop: Arc<Desktop>,
+        watchers: Arc<Watchers>,
+    ) -> Arc<Self> {
         let exe = service_exe
             .parent()
             .unwrap_or(Path::new("."))
@@ -210,10 +226,14 @@ impl Trays {
                 None
             }
         };
+        // Until the console's watcher reports, nothing is known to be the user's own.
+        let start = modes(true, false);
+        backend.set_plain(start.plain);
         let trays = Arc::new(Self {
             exe,
             backend,
             desktop,
+            watchers,
             slots: Mutex::default(),
             reports: Mutex::default(),
             told: Mutex::default(),
@@ -221,8 +241,7 @@ impl Trays {
             notches: Mutex::default(),
             typing: Mutex::default(),
             stopping: AtomicBool::new(false),
-            // Typing waits for the console's helper.
-            blocked: Mutex::new(true),
+            modes: Mutex::new(start),
             server: OnceLock::new(),
         });
         trays.adopt_running();
@@ -245,13 +264,21 @@ impl Trays {
                 trays.send_units();
             }
         });
+        let changed = Arc::downgrade(self);
+        self.watchers.on_change(move || {
+            if let Some(trays) = changed.upgrade() {
+                trays.apply();
+            }
+        });
         let watching = Arc::downgrade(self);
         std::thread::spawn(move || {
             while let Some(trays) = watching.upgrade() {
-                if lock(&trays.told).is_some() && trays.backend.driver_mode() {
+                // A watcher that stops reporting, and the service's own look, are noticed here.
+                if trays.backend.driver_mode() {
                     trays.apply();
                 }
                 trays.supervise();
+                trays.watchers.supervise();
                 drop(trays);
                 std::thread::sleep(WATCH);
             }
@@ -438,22 +465,32 @@ impl Trays {
         self.refresh();
     }
 
-    /// A message from `peer`; only the helper the service started is heard.
+    /// A message from `peer`; only the helper and the watcher the service started are heard,
+    /// each about its own.
     pub fn helper(&self, peer: &Peer, msg: Helper) {
+        if let Helper::Desktop { secure, elevated } = msg {
+            self.watchers.report(peer, secure, elevated);
+            return;
+        }
         // Anyone may write these; saying so in the log would only let them fill it.
         if !is_helper(peer, self.child(peer.session)) {
             return;
         }
         let console = sys::console_session() == Some(peer.session);
         match msg {
-            Helper::Focus { blocked } => self.report(peer.pid, |r| r.blocked = blocked),
+            Helper::Desktop { .. } => {}
             Helper::Repeat { delay, speed } => {
                 self.report(peer.pid, |r| r.repeat = Some((delay.min(3), speed.min(31))));
             }
             Helper::Wheel { unit, notches } => {
                 // However many it claims, a report carries so many, and that is what is counted.
                 let notches = notches.clamp(-(wheel::MAX_NOTCHES as i8), wheel::MAX_NOTCHES as i8);
-                if console && notches != 0 && self.notches_allowed(peer.session, notches) {
+                // Volume keys are no key of the keyboard's own: none where only those type.
+                if console
+                    && notches != 0
+                    && !self.privileged()
+                    && self.notches_allowed(peer.session, notches)
+                {
                     wheel::volume(unit, i16::from(notches));
                 }
             }
@@ -474,16 +511,14 @@ impl Trays {
             if !reports.contains_key(&pid) {
                 info!("the tray helper (pid {pid}) reports");
             }
-            let report = reports.entry(pid).or_insert(Report {
-                blocked: false,
-                repeat: None,
-            });
+            let report = reports.entry(pid).or_insert(Report { repeat: None });
             update(report);
         }
         self.refresh();
     }
 
     pub fn gone(&self, peer: &Peer) {
+        self.watchers.gone(peer);
         if peer.role == Role::Tray {
             lock(&self.reports).remove(&peer.pid);
             self.refresh();
@@ -547,18 +582,31 @@ impl Trays {
         })
     }
 
-    /// Gives the engine the helper's word on the focused window, over the secure desktop's own.
+    /// Whether keys may now only type themselves, by the watcher and the service's own look.
+    fn privileged(&self) -> bool {
+        self.watchers.privileged(|| self.desktop.secure())
+    }
+
+    /// Tells the engine what it may type, by the watcher's word and the console's helper.
     pub fn apply(&self) {
-        let report = self.console_helper().map(|(_, report)| report);
-        let now = blocked(report, || self.desktop.secure());
-        let mut last = lock(&self.blocked);
-        if std::mem::replace(&mut *last, now) != now {
+        let now = modes(self.privileged(), self.console_helper().is_some());
+        let mut last = lock(&self.modes);
+        let old = std::mem::replace(&mut *last, now);
+        // Plain typing starts before and ends after any other change.
+        if now.plain && !old.plain {
+            info!("keys type only themselves");
+            self.backend.set_plain(true);
+        }
+        if now.blocked != old.blocked {
             info!(
                 "typing through the helper is {}",
-                if now { "off" } else { "on" }
+                if now.blocked { "off" } else { "on" }
             );
-            drop(last);
-            self.backend.set_input_blocked(now);
+            self.backend.set_input_blocked(now.blocked);
+        }
+        if !now.plain && old.plain {
+            info!("keys type as set");
+            self.backend.set_plain(false);
         }
     }
 
@@ -579,12 +627,13 @@ impl Trays {
         }
     }
 
-    /// Types `out` through the console's helper. Over the secure desktop only releases go: the
-    /// presses would be lost there, or land in a window the user did not choose.
+    /// Types `out` through the console's helper. Over the secure desktop or an elevated window
+    /// only releases go: the presses would be lost there, or land in a window the user did not
+    /// choose, and the helper would learn what is typed.
     fn keys(&self, out: &[Output]) {
         let Some(pid) = *lock(&self.told) else { return };
         let presses = out.iter().any(|o| releases_only(&[*o]).is_empty());
-        let out = if presses && self.desktop.secure() {
+        let out = if presses && self.privileged() {
             releases_only(out)
         } else {
             out.to_vec()
@@ -638,32 +687,21 @@ mod tests {
     }
 
     #[test]
-    fn typing_waits_for_the_helper_and_stops_for_the_secure_desktop() {
-        let ok = Report {
-            blocked: false,
-            repeat: None,
-        };
-        assert!(blocked(None, || false), "no helper has reported");
-        assert!(!blocked(Some(ok), || false));
-        assert!(
-            blocked(Some(ok), || true),
-            "a helper that says all is well is not believed"
-        );
-        let refused = Report {
-            blocked: true,
-            ..ok
-        };
-        assert!(blocked(Some(refused), || false));
-    }
-
-    #[test]
-    fn the_secure_desktop_is_looked_for_only_when_it_matters() {
-        let refused = Report {
-            blocked: true,
-            repeat: None,
-        };
-        assert!(blocked(Some(refused), || panic!("no need to look")));
-        assert!(blocked(None, || panic!("no need to look")));
+    fn privileged_contexts_type_plainly_through_the_driver_and_not_through_the_helper() {
+        // (privileged, console helper) -> (plain, blocked)
+        let table = [
+            (false, true, false, false),
+            (false, false, false, true),
+            (true, true, true, true),
+            (true, false, true, true),
+        ];
+        for (privileged, helper, plain, blocked) in table {
+            assert_eq!(
+                modes(privileged, helper),
+                Modes { plain, blocked },
+                "{privileged} {helper}"
+            );
+        }
     }
 
     #[test]
