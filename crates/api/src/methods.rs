@@ -2,8 +2,8 @@
 
 use crate::dto::{
     Actuation, AppSettings, DevKey, DeviceInfo, DevicesView, Edits, HypershiftEdits, ImportView,
-    KeyPath, LegacySummary, LightingState, MacroState, Migrated, ProfilesView, Status, TrayInfo, WindowOpened,
-    WriteResult,
+    KeyPath, LegacySummary, LightingState, MacroState, Migrated, ProfilesView, Status, TrayInfo,
+    WindowOpened, WriteResult,
 };
 use crate::gamepad::{Config, DriverStatus, Input};
 use crate::settings::{CloseAction, DevPanel, DevTraffic, DevWindow};
@@ -25,8 +25,10 @@ api! {
     /// the tray anyway.
     medium fn set_tray_autostart(on: bool) -> ();
     /// Opens the window in the asking client's own session, or brings forward the one open
-    /// there; `hidden` starts it in the tray. The service picks the program and its arguments.
-    medium fn open_window(#[serde(default)] hidden: bool) -> WindowOpened;
+    /// there. The service picks the program and its arguments.
+    medium fn open_window() -> WindowOpened;
+    /// Starts the tray helper in the asking client's own session unless one runs there.
+    medium fn ensure_tray() -> ();
 
     /// The keyboard `id`, or the idle status of none.
     high fn status(id: Option<String>) -> Status;
@@ -230,7 +232,8 @@ mod tests {
             },
             tray_info {},
             set_tray_autostart { on: false },
-            open_window { hidden: true },
+            open_window {},
+            ensure_tray {},
             status { id: Some(id()) },
             status { id: None },
             devices {},
@@ -416,7 +419,16 @@ mod tests {
             .filter(|(_, level)| *level == Level::Medium)
             .map(|(name, _)| *name)
             .collect();
-        assert_eq!(medium, ["ping", "tray_info", "set_tray_autostart", "open_window"]);
+        assert_eq!(
+            medium,
+            [
+                "ping",
+                "tray_info",
+                "set_tray_autostart",
+                "open_window",
+                "ensure_tray"
+            ]
+        );
         for req in samples() {
             let listed = Request::METHODS.iter().find(|(n, _)| *n == req.name());
             assert_eq!(listed.map(|(_, level)| *level), Some(req.level()));

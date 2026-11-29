@@ -75,6 +75,14 @@ impl Desktop {
         self.view()(peer)
     }
 
+    /// Whether the console's desktop is locked or secure: injected keys do not reach it.
+    pub fn secure(&self) -> bool {
+        let Some(console) = crate::sys::console_session() else {
+            return true;
+        };
+        lock(&self.sessions).locked(console) || self.secure_ui(console)
+    }
+
     /// `sees_input` for many clients at one moment; the console's processes are looked at
     /// only if some client gets that far.
     pub fn view(&self) -> impl Fn(&Peer) -> bool + '_ {

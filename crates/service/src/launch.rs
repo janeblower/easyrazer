@@ -77,7 +77,6 @@ struct Slot {
 /// A request as `decide` sees it.
 #[derive(Clone, Copy, Debug)]
 struct Ask {
-    hidden: bool,
     /// The launcher of a shortcut click, which may always reopen a closed window.
     launcher: bool,
     /// When this client asked before.
@@ -96,10 +95,9 @@ struct Seen {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Decision {
-    /// The window is open: bring it forward, or leave it where it is for a hidden start.
+    /// The window is open: bring it forward.
     Open {
         pid: u32,
-        activate: bool,
     },
     Spawn,
     Refuse(&'static str),
@@ -113,10 +111,7 @@ fn decide(seen: Seen, ask: Ask, now: Instant) -> Decision {
         return Decision::Refuse("asked too often");
     }
     if let Some(pid) = seen.alive {
-        return Decision::Open {
-            pid,
-            activate: !ask.hidden,
-        };
+        return Decision::Open { pid };
     }
     if seen.spawning {
         return Decision::Refuse("the window is starting");
@@ -127,8 +122,7 @@ fn decide(seen: Seen, ask: Ask, now: Instant) -> Decision {
     {
         return Decision::Refuse("the window was just started; try again");
     }
-    let interactive = ask.launcher && !ask.hidden;
-    if !interactive && seen.closed_ago.is_some_and(|ago| ago < CLOSED_HOLDS) {
+    if !ask.launcher && seen.closed_ago.is_some_and(|ago| ago < CLOSED_HOLDS) {
         return Decision::Refuse("the window was just closed");
     }
     Decision::Spawn
@@ -196,7 +190,7 @@ impl Launcher {
         lock(&self.windows).remove(&session);
     }
 
-    pub fn open_window(&self, peer: &Peer, hidden: bool) -> Result<WindowOpened, String> {
+    pub fn open_window(&self, peer: &Peer) -> Result<WindowOpened, String> {
         let exe = self
             .exe
             .as_ref()
@@ -213,7 +207,6 @@ impl Launcher {
             windows.retain(|_, slot| slot.prune(now));
             let slot = windows.entry(session).or_default();
             let ask = Ask {
-                hidden,
                 launcher: peer.role == Role::Launcher,
                 last: slot.asked.get(&peer.pid).copied(),
             };
@@ -227,14 +220,12 @@ impl Launcher {
         };
         match decision {
             Decision::Refuse(why) => Err(why.into()),
-            Decision::Open { pid, activate } => {
-                if activate {
-                    self.activate(session, pid);
-                }
+            Decision::Open { pid } => {
+                self.activate(session, pid);
                 Ok(WindowOpened { pid })
             }
             Decision::Spawn => {
-                let spawned = spawn(exe, &token, hidden);
+                let spawned = spawn_in(exe, &token, Some(HIGH), &command_line(exe));
                 let mut windows = lock(&self.windows);
                 let slot = windows.entry(session).or_default();
                 slot.spawning = false;
@@ -286,8 +277,23 @@ impl Slot {
     }
 }
 
-fn spawn(exe: &Path, user: &OwnedHandle, hidden: bool) -> Result<Child, String> {
-    let token = sys::primary_at(user, HIGH).map_err(|e| format!("cannot raise the token: {e}"))?;
+/// Starts `exe` with `command_line` as the user of `user`: with a copy of the session's token
+/// raised to integrity level `rid`, or with the session's token itself.
+pub(crate) fn spawn_in(
+    exe: &Path,
+    user: &OwnedHandle,
+    rid: Option<u32>,
+    command_line: &str,
+) -> Result<Child, String> {
+    let raised;
+    let token = match rid {
+        Some(rid) => {
+            raised = sys::primary_at(user, rid)
+                .map_err(|e| format!("cannot set the token's level: {e}"))?;
+            &raised
+        }
+        None => user,
+    };
     let user_vars = sys::user_environment(user).map_err(|e| format!("no environment: {e}"))?;
     let machine: Vec<_> = std::env::vars_os()
         .map(|(n, v)| {
@@ -297,11 +303,11 @@ fn spawn(exe: &Path, user: &OwnedHandle, hidden: bool) -> Result<Child, String> 
         .collect();
     let block = block(&environment(&user_vars, &machine));
     let dir = exe.parent().unwrap_or(Path::new("."));
-    sys::spawn_as(&token, exe, &command_line(exe, hidden), &block, dir)
+    sys::spawn_as(token, exe, command_line, &block, dir)
         .map_err(|e| format!("cannot start {}: {e}", exe.display()))
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     a.to_string_lossy()
         .eq_ignore_ascii_case(&b.to_string_lossy())
 }
@@ -316,7 +322,7 @@ fn ours(peer: &Peer, session: u32, pid: u32) -> bool {
 
 /// A client may have a window only in its own session and only as the user logged on there:
 /// another user's process in that session gets none.
-fn allowed(peer: &Peer, session_user: &str) -> Result<(), String> {
+pub(crate) fn allowed(peer: &Peer, session_user: &str) -> Result<(), String> {
     if peer.session == 0 {
         return Err("no window in session 0".into());
     }
@@ -333,10 +339,9 @@ fn window_exe(service_exe: &Path) -> PathBuf {
         .join(WINDOW_EXE)
 }
 
-/// The only command lines the service starts the window with.
-fn command_line(exe: &Path, hidden: bool) -> String {
-    let tray = if hidden { " --tray" } else { "" };
-    format!("\"{}\" --window{tray}", exe.display())
+/// The only command line the service starts the window with.
+fn command_line(exe: &Path) -> String {
+    format!("\"{}\" --window", exe.display())
 }
 
 fn pick<'a>(vars: &'a [(String, String)], names: &[&str]) -> Vec<(String, String)> {
@@ -422,12 +427,8 @@ mod tests {
         assert!(allowed(&peer("S-1-5-18", 0), "S-1-5-18").is_err());
     }
 
-    fn ask(hidden: bool, launcher: bool, last: Option<Instant>) -> Ask {
-        Ask {
-            hidden,
-            launcher,
-            last,
-        }
+    fn ask(launcher: bool, last: Option<Instant>) -> Ask {
+        Ask { launcher, last }
     }
 
     fn refused(decision: Decision) -> bool {
@@ -435,17 +436,18 @@ mod tests {
     }
 
     #[test]
-    fn an_open_window_is_brought_forward_unless_hidden() {
+    fn an_open_window_is_brought_forward() {
         let now = Instant::now();
         let seen = Seen {
             alive: Some(42),
             ..Seen::default()
         };
-        let open = |activate| Decision::Open { pid: 42, activate };
-        assert_eq!(decide(seen, ask(false, true, None), now), open(true));
-        assert_eq!(decide(seen, ask(true, true, None), now), open(false));
         assert_eq!(
-            decide(Seen::default(), ask(false, true, None), now),
+            decide(seen, ask(true, None), now),
+            Decision::Open { pid: 42 }
+        );
+        assert_eq!(
+            decide(Seen::default(), ask(true, None), now),
             Decision::Spawn
         );
     }
@@ -458,9 +460,9 @@ mod tests {
             ..Seen::default()
         };
         let just = Some(now - Duration::from_millis(500));
-        assert!(refused(decide(seen, ask(false, true, just), now)));
+        assert!(refused(decide(seen, ask(true, just), now)));
         let before = Some(now - Duration::from_secs(3));
-        assert!(!refused(decide(seen, ask(false, true, before), now)));
+        assert!(!refused(decide(seen, ask(true, before), now)));
     }
 
     #[test]
@@ -471,18 +473,15 @@ mod tests {
             started: Some(now),
             ..Seen::default()
         };
-        assert!(refused(decide(starting, ask(false, true, None), now)));
+        assert!(refused(decide(starting, ask(true, None), now)));
         let crashed = Seen {
             closed_ago: Some(Duration::from_millis(100)),
             started: Some(now - Duration::from_millis(300)),
             ..Seen::default()
         };
-        assert!(refused(decide(crashed, ask(false, true, None), now)));
+        assert!(refused(decide(crashed, ask(true, None), now)));
         let later = now + Duration::from_secs(2);
-        assert_eq!(
-            decide(crashed, ask(false, true, None), later),
-            Decision::Spawn
-        );
+        assert_eq!(decide(crashed, ask(true, None), later), Decision::Spawn);
     }
 
     #[test]
@@ -493,17 +492,13 @@ mod tests {
             started: Some(now - Duration::from_secs(60)),
             ..Seen::default()
         };
-        assert_eq!(decide(closed, ask(false, true, None), now), Decision::Spawn);
-        assert!(refused(decide(closed, ask(true, true, None), now)));
-        assert!(refused(decide(closed, ask(false, false, None), now)));
+        assert_eq!(decide(closed, ask(true, None), now), Decision::Spawn);
+        assert!(refused(decide(closed, ask(false, None), now)));
         let long_ago = Seen {
             closed_ago: Some(Duration::from_secs(11)),
             ..closed
         };
-        assert_eq!(
-            decide(long_ago, ask(true, false, None), now),
-            Decision::Spawn
-        );
+        assert_eq!(decide(long_ago, ask(false, None), now), Decision::Spawn);
     }
 
     #[test]
@@ -525,12 +520,8 @@ mod tests {
         ));
         assert_eq!(exe, Path::new(r"C:\Program Files\EasyRazer\easyrazer.exe"));
         assert_eq!(
-            command_line(&exe, false),
+            command_line(&exe),
             r#""C:\Program Files\EasyRazer\easyrazer.exe" --window"#
-        );
-        assert_eq!(
-            command_line(&exe, true),
-            r#""C:\Program Files\EasyRazer\easyrazer.exe" --window --tray"#
         );
     }
 

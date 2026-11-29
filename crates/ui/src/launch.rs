@@ -32,13 +32,17 @@ pub fn high() -> bool {
     sys::integrity(sys::current_process()).is_some_and(|l| l >= 0x3000)
 }
 
-/// Asks the installed service to open the window in this session, or bring it forward.
+/// Asks the installed service to open the window in this session, or bring it forward. A start
+/// with Windows (`hidden`), which an earlier app left behind, only wants the tray.
 pub fn ask_service(hidden: bool) -> Result<(), String> {
     // The service may answer by waking a window already open: it may come forward on its own.
     sys::allow_foreground();
     let options = Options { name: PIPE_NAME.into(), role: Role::Launcher, version: VERSION.into(), trust: Trust::Service };
     let (client, _) = Client::connect(options).map_err(|e| format!("{}: {e}", easyrazer_api::UNAVAILABLE))?;
-    let opened = client.open_window(hidden)?;
+    if hidden {
+        return client.ensure_tray();
+    }
+    let opened = client.open_window()?;
     sys::allow_foreground_to(opened.pid);
     Ok(())
 }
