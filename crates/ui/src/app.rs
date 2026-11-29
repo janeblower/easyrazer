@@ -181,7 +181,7 @@ impl App {
         }
         // The tray and backend messages follow the stored language.
         if settings.language.is_none() {
-            let _ = b.set_language(i18n::system_language().to_string());
+            let _ = b.set_language(i18n::system_language(&easyrazer_backend::sys::user_locale()).to_string());
         }
         self.lang = b.lang();
         self.tray.retitle(&self.lang);
@@ -229,7 +229,7 @@ impl App {
     }
 
     pub fn fw_rapid(&self) -> bool {
-        self.status.as_ref().and_then(|s| s.analog).is_some_and(|a| a.firmware_rapid)
+        self.status.as_ref().and_then(|s| s.analog.as_ref()).is_some_and(|a| a.firmware_rapid)
     }
 
     /// Rapid Trigger and Snap Tap work now: on the host in driver mode, or in the keyboard's firmware.

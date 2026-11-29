@@ -46,7 +46,7 @@ pub enum Store {
 }
 
 /// What the UI needs to build the controls of one effect.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EffectInfo {
     pub name: String,
     pub colors: usize,

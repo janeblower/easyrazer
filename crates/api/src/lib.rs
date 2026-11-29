@@ -4,10 +4,15 @@
 #[macro_use]
 mod macros;
 mod client;
+pub mod dto;
 pub mod frame;
+pub mod gamepad;
+pub mod i18n;
+pub mod layout;
 mod notices;
 mod pipe;
 mod server;
+pub mod settings;
 #[cfg(test)]
 mod transport_tests;
 
@@ -114,8 +119,48 @@ pub enum ServerMsg {
     Tray(TrayCmd),
 }
 
+/// What the service tells its clients without being asked.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Event {
+    Status(dto::Status),
+    /// The keyboard list or the picked keyboard changed.
+    Devices,
+    KeyDepth {
+        id: String,
+        key: u8,
+        depth: u8,
+        travel: u8,
+        down: bool,
+    },
+    /// A slot is being read; `key` is the press point just read.
+    ReadProgress {
+        id: String,
+        done: usize,
+        total: usize,
+        key: Option<(u8, f32)>,
+    },
+    HidLog {
+        id: String,
+        entry: razer_core::logged::Entry,
+    },
+    SettingsChanged,
+    LanguageChanged,
+    SnapTap {
+        id: String,
+        on: bool,
+    },
+    GamepadEnabled {
+        id: String,
+        profile: u32,
+        enabled: bool,
+    },
+    /// The engine types through the virtual keyboard (`true`) or `SendInput`, after it claimed
+    /// the keyboard, could not, or the driver failed.
+    KeyboardDriver {
+        id: String,
+        active: bool,
+    },
+    Error(String),
     /// Bring the window to the front.
     Activate,
     Shutdown {
@@ -126,9 +171,7 @@ pub enum Event {
 impl Event {
     /// High-rate events that a newer one replaces, such as key depth.
     pub fn is_stream(&self) -> bool {
-        match self {
-            Event::Activate | Event::Shutdown { .. } => false,
-        }
+        matches!(self, Event::KeyDepth { .. })
     }
 }
 

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::packet::{self, Response, Status};
 use crate::transport::{Error, MAX_POLLS, Report, Transport};
@@ -14,7 +14,7 @@ use crate::transport::{Error, MAX_POLLS, Report, Transport};
 /// Entries kept unless [`Log::set_capacity`] says otherwise.
 pub const CAPACITY: usize = 1000;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub seq: u64,
     /// Unix time, ms.

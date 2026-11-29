@@ -5,51 +5,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use razer_core::lighting::Rgb;
-use razer_core::macros::Event;
 use razer_core::profiles::Snapshot;
-use razer_core::rapid::SnapGroup;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CloseAction {
-    #[default]
-    Ask,
-    Tray,
-    Exit,
-}
+pub use easyrazer_api::settings::{CloseAction, DEV_LOG_SIZE, DEV_LOG_SIZES, DEV_RECENT_MAX, DevPanel, DevTraffic, DevWindow, Dock, Macro, Rapid, SnapTap};
 
 /// An unknown value must not reset the whole file.
 fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
     Ok(serde_json::from_value(v).unwrap_or_default())
-}
-
-/// Rapid Trigger of one key in mm; kept while off, so turning it back on brings the values back.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Rapid {
-    pub enabled: bool,
-    pub press: f32,
-    pub release: f32,
-    #[serde(default)]
-    pub continuous: bool,
-}
-
-/// Snap Tap of a profile; the groups stay while it is off, so Fn+LShift brings them back.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SnapTap {
-    pub enabled: bool,
-    pub groups: Vec<SnapGroup>,
-}
-
-/// A macro of the app's library; the keyboard keeps only its body, under the library's id.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Macro {
-    pub name: String,
-    pub events: Vec<Event>,
-    /// The keyboard's flash holds these events.
-    pub written: bool,
 }
 
 /// A profile of the app; written to a flash slot it also works without the app.
@@ -76,54 +40,6 @@ pub struct Profile {
     #[serde(with = "crate::stored::colors")]
     pub custom: Option<BTreeMap<u8, Rgb>>,
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Dock {
-    Left,
-    Right,
-    Bottom,
-    Window,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DevPanel {
-    pub open: bool,
-    pub dock: Dock,
-    /// Logical px across the dock.
-    pub size: u32,
-}
-
-impl Default for DevPanel {
-    fn default() -> Self {
-        Self { open: true, dock: Dock::Right, size: 420 }
-    }
-}
-
-/// Logical px of the separate developer window.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DevWindow {
-    pub x: f64,
-    pub y: f64,
-    pub w: f64,
-    pub h: f64,
-}
-
-/// How the developer traffic log is shown; names as the window keys its texts by.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DevTraffic {
-    pub columns: Vec<String>,
-    pub show: String,
-    pub background: bool,
-}
-
-/// Lines the developer console keeps for recall.
-pub const DEV_RECENT_MAX: usize = 20;
-
-pub const DEV_LOG_SIZE: usize = 10_000;
-/// Bounds of `dev_log_size`: entries hold whole reports, and every window keeps a copy.
-pub const DEV_LOG_SIZES: std::ops::RangeInclusive<usize> = 1000..=50_000;
 
 /// Settings from before per-model storage hold the profiles of the only model supported then.
 const LEGACY_MODEL: u16 = 0x0266;
@@ -440,7 +356,8 @@ mod tests {
     use super::*;
     use razer_core::binding;
     use razer_core::profiles::RawKey;
-    use razer_core::rapid::SnapRule;
+    use razer_core::macros::Event;
+    use razer_core::rapid::{SnapGroup, SnapRule};
 
     #[test]
     fn empty_gamepad_layouts_get_defaults_once_and_custom_layouts_stay() {

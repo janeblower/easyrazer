@@ -15,7 +15,6 @@ pub mod engine;
 mod focus;
 pub mod gamepad;
 mod hidout;
-pub mod i18n;
 mod profiles;
 pub mod settings;
 mod stored;
@@ -27,3 +26,4 @@ mod wake;
 mod wheel;
 
 pub use api::{Backend, Event};
+pub use easyrazer_api::i18n;

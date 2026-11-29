@@ -13,6 +13,7 @@ use razer_core::binding::Mouse;
 use razer_core::rapid::Output;
 
 use crate::engine::Sink;
+pub use easyrazer_api::dto::{KeyPath as Path, KeyPathWhy as Why};
 
 pub use claim::{Claim, REOPEN, claim, elevated, open, usable};
 use claim::ready;
@@ -177,27 +178,6 @@ fn send(d: &mut dyn Device, step: &Step) -> io::Result<()> {
             r => return r,
         }
     }
-}
-
-/// Why keys go out through `SendInput`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Why {
-    /// The first status check has not answered yet.
-    Checking,
-    NotInstalled,
-    /// The driver is there, but only an elevated process may claim it.
-    NeedsAdmin,
-    /// A claim failed or the driver did; the next try is in `retry_in`.
-    Error { retry_in: Duration },
-    /// Not claimed yet.
-    Starting,
-}
-
-/// The way keys go out while the engine runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Path {
-    Driver,
-    SendInput(Why),
 }
 
 fn path(active: bool, ready: Option<bool>, elevated: bool, claim: &Claim, now: Instant) -> Path {

@@ -10,40 +10,21 @@ use razer_core::actuation::Outcome;
 use razer_core::analog::KeyAssignment;
 use razer_core::binding::{self, Action};
 use razer_core::control::{LED_GAME, LED_MACRO};
-use razer_core::devices;
-use razer_core::keymap;
-use razer_core::layout::{self as kb_layout, Board};
 use razer_core::lighting::Look;
 use razer_core::logged::Entry;
 use razer_core::macros;
 use razer_core::rapid::Output;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+
+pub use easyrazer_api::Event;
+pub use easyrazer_api::dto::{Actuation, AppSettings, ApplyResult, BindResult, Edits, ImportView, KeyPath, KeyPathWhy, WriteResult};
+pub use easyrazer_api::layout::{KeyView, dev_commands, layout, lighting_layout};
 
 use crate::boards::{self, Boards, DevicesView, Hooks};
-use crate::device::{self, Device, Hypershift, HypershiftEdits, LightingState, MacroState, ProfilesView, Status, Written, mm};
+use crate::device::{self, Device, HypershiftEdits, LightingState, MacroState, ProfilesView, Status, Written, mm};
 use crate::engine::{self, Sink};
-use crate::settings::{self, CloseAction, DevPanel, DevTraffic, DevWindow, Rapid, Settings, Shared, SnapTap};
+use crate::settings::{self, CloseAction, DevPanel, DevTraffic, DevWindow, Settings, Shared};
 use crate::{autostart, dev, focus, gamepad, i18n, wake, wheel};
-
-/// What the backend tells the window without being asked.
-#[derive(Clone, Debug, Serialize)]
-pub enum Event {
-    Status(Status),
-    /// The keyboard list or the picked keyboard changed.
-    Devices,
-    KeyDepth { id: String, key: u8, depth: u8, travel: u8, down: bool },
-    /// A slot is being read; `key` is the press point just read.
-    ReadProgress { id: String, done: usize, total: usize, key: Option<(u8, f32)> },
-    HidLog { id: String, entry: Entry },
-    SettingsChanged,
-    LanguageChanged,
-    SnapTap { id: String, on: bool },
-    GamepadEnabled { id: String, profile: u32, enabled: bool },
-    /// The engine types through the virtual keyboard (`true`) or `SendInput`, after it claimed the
-    /// keyboard, could not, or the driver failed.
-    KeyboardDriver { id: String, active: bool },
-    Error(String),
-}
 
 pub struct Backend {
     pub settings: Shared,
@@ -59,72 +40,6 @@ pub struct Backend {
 /// A command that panicked mid-way leaves the device in a usable state, so poisoning is ignored.
 pub fn lock(d: &Mutex<Device>) -> MutexGuard<'_, Device> {
     d.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct KeyView {
-    /// Key name from `keymap`, empty for lighting zones.
-    pub name: &'static str,
-    #[serde(flatten)]
-    pub key: kb_layout::LayoutKey,
-}
-
-fn key_views(keys: Vec<kb_layout::LayoutKey>) -> Vec<KeyView> {
-    keys.into_iter().map(|key| KeyView { name: keymap::name(key.key).unwrap_or(""), key }).collect()
-}
-
-#[derive(Serialize)]
-#[serde(tag = "status", rename_all = "lowercase")]
-pub enum ApplyResult {
-    Ok { key: u8, mm: f32 },
-    Unconfirmed { key: u8, mm: f32 },
-    Error { key: u8, message: String },
-}
-
-#[derive(Serialize)]
-#[serde(tag = "status", rename_all = "lowercase")]
-pub enum BindResult {
-    Ok { key: u8, action: Option<Action> },
-    Unconfirmed { key: u8, action: Option<Action> },
-    Error { key: u8, message: String },
-}
-
-#[derive(Serialize)]
-pub struct Actuation {
-    pub values: BTreeMap<u8, f32>,
-    /// Keys whose press point a replug would reset.
-    pub unsaved: Vec<u8>,
-    /// Rapid Trigger per key, from the app's settings.
-    pub rapid: BTreeMap<u8, Rapid>,
-    /// Snap Tap of the loaded profile.
-    pub snap: SnapTap,
-    /// Firmware continuous Rapid Trigger of the loaded profile.
-    pub continuous: bool,
-    /// `null` for a binding the app cannot show, such as the Fn key.
-    pub bindings: BTreeMap<u8, Option<Action>>,
-    pub unsaved_bindings: Vec<u8>,
-    pub hypershift: Hypershift,
-    /// Id of the loaded profile the table belongs to.
-    pub profile: Option<u32>,
-}
-
-/// Edits sent to the keyboard without saving them to a slot.
-pub struct Edits {
-    pub changes: Vec<(u8, f32)>,
-    pub rapid: BTreeMap<u8, Rapid>,
-    pub snap: Option<SnapTap>,
-    pub continuous: Option<bool>,
-    pub bindings: Vec<(u8, Action)>,
-    pub hypershift: HypershiftEdits,
-}
-
-#[derive(Serialize)]
-pub struct WriteResult {
-    pub results: Vec<ApplyResult>,
-    pub unsaved: Vec<u8>,
-    pub bindings: Vec<BindResult>,
-    pub unsaved_bindings: Vec<u8>,
-    pub hypershift: Hypershift,
 }
 
 impl From<Written> for WriteResult {
@@ -152,25 +67,6 @@ impl From<Written> for WriteResult {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct AppSettings {
-    pub autostart: bool,
-    pub close_action: CloseAction,
-    pub watch_synapse: bool,
-    pub confirm_write: bool,
-    pub autostart_offered: bool,
-    pub check_updates: bool,
-    pub language: Option<String>,
-    pub dev_mode: bool,
-    pub dev_log_size: usize,
-    pub unverified_writes: bool,
-    pub wheel_volume: bool,
-    pub dev_panel: Option<DevPanel>,
-    pub dev_window: Option<DevWindow>,
-    pub dev_recent: Vec<String>,
-    pub dev_traffic: Option<DevTraffic>,
-}
-
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Link {
@@ -179,28 +75,6 @@ pub enum Link {
     LatestRelease,
     /// OpenGL on Windows on ARM comes from this Store package.
     GlCompatibilityPack,
-}
-
-#[derive(Serialize)]
-pub struct ImportView {
-    pub view: ProfilesView,
-    pub name: String,
-    pub dropped: usize,
-}
-
-/// The keys of a model's map; the full-size board for an unknown model.
-pub fn layout(model: Option<&str>) -> Vec<KeyView> {
-    let spec = devices::all().iter().find(|d| model == Some(d.name.as_str()));
-    key_views(kb_layout::keys(spec.map_or(Board::Full, |d| d.layout)))
-}
-
-pub fn lighting_layout() -> Vec<KeyView> {
-    key_views(kb_layout::lighting_keys())
-}
-
-/// Every command the developer console knows by name.
-pub fn dev_commands() -> BTreeMap<String, razer_core::registry::CommandInfo> {
-    razer_core::registry::all().clone()
 }
 
 /// Opens the Dynamic Lighting page of Windows Settings, where it can be switched per device.
@@ -224,7 +98,6 @@ pub fn latest_release() -> Result<String, String> {
     crate::updates::latest()
 }
 
-pub use crate::hidout::{Path as KeyPath, Why as KeyPathWhy};
 
 /// How keys go out while driver mode runs; none while it does not.
 pub fn key_path() -> Option<KeyPath> {
@@ -545,7 +418,6 @@ impl Backend {
     pub fn app_settings(&self) -> AppSettings {
         let s = self.settings().clone();
         AppSettings {
-            autostart: autostart::enabled(),
             close_action: s.close_action,
             watch_synapse: s.watch_synapse,
             confirm_write: s.confirm_write,
@@ -560,6 +432,7 @@ impl Backend {
             dev_window: s.dev_window,
             dev_recent: s.dev_recent,
             dev_traffic: s.dev_traffic,
+            gamepad: gamepad::AVAILABLE,
         }
     }
 

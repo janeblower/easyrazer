@@ -11,7 +11,7 @@ use razer_core::analog::{self, Analog, KeyAssignment};
 use razer_core::binding::{self, Action};
 use razer_core::devices::{self, DeviceSpec};
 use razer_core::hid::{self, HidTransport, Unit};
-use razer_core::lighting::{self, EffectInfo, Look, Rgb, Store};
+use razer_core::lighting::{self, Look, Store};
 use razer_core::rapid::{Config, SnapRule, Trigger};
 use razer_core::logged::{Entry, Log, Logged};
 use razer_core::packet::Command;
@@ -20,7 +20,6 @@ use razer_core::macros::{self, Event};
 use razer_core::profiles::{self as slots, RawKey, Snapshot};
 use razer_core::layout::{self, Board};
 use razer_core::{control, trigger};
-use serde::{Deserialize, Serialize};
 
 use crate::dynamic_lighting;
 use crate::engine::{self, EngineHandle, MenuListener, Sink};
@@ -30,36 +29,12 @@ use crate::transfer;
 use crate::wake;
 use crate::settings::{self, DeviceData, Macro, Rapid, Shared, SnapTap};
 
+pub use easyrazer_api::dto::{AnalogInfo, Hypershift, HypershiftEdits, LightingState, MacroState, ProfileView, ProfilesView, Status};
+
 pub type Control = Logged<HidTransport>;
 
 /// Marks a key of `ram` as unknown so the next load writes it; the firmware takes no `fnId` 0xFF.
 const UNKNOWN_FN: u8 = 0xFF;
-
-#[derive(Clone, Debug, Serialize)]
-pub struct Status {
-    /// The keyboard this is about; `None` before any was met.
-    pub id: Option<String>,
-    pub device: bool,
-    pub synapse: bool,
-    /// Driver mode chosen in the app: the host engine types, Rapid Trigger works.
-    pub driver_mode: bool,
-    pub profile: Option<u32>,
-    pub profile_name: Option<String>,
-    pub model: Option<String>,
-    /// The model is checked on hardware; others get RAM writes only when the settings allow.
-    pub verified: bool,
-    /// The keyboard's press-point scale and what its firmware runs.
-    pub analog: Option<&'static Analog>,
-    /// Restoring applied settings after a connect failed; reported once.
-    pub error: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct MacroState {
-    pub macros: BTreeMap<u16, Macro>,
-    /// Free bytes in the keyboard's macro store.
-    pub free: Option<u32>,
-}
 
 /// Keys after a write, and the keys a replug would reset.
 pub struct Written {
@@ -69,59 +44,6 @@ pub struct Written {
     pub unsaved_bindings: Vec<u8>,
     pub hypershift: Hypershift,
     pub scale: &'static Analog,
-}
-
-/// The loaded profile's Hypershift layer as the window edits it.
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct Hypershift {
-    pub values: BTreeMap<u8, f32>,
-    /// `None` for what the app cannot show, such as the Fn key.
-    pub bindings: BTreeMap<u8, Option<Action>>,
-    /// Keys that differ from the profile's slot.
-    pub unsaved: Vec<u8>,
-}
-
-/// Hypershift edits from the window.
-#[derive(Clone, Debug, Default, Deserialize)]
-pub struct HypershiftEdits {
-    pub values: Vec<(u8, f32)>,
-    pub bindings: Vec<(u8, Action)>,
-}
-
-impl HypershiftEdits {
-    pub fn is_empty(&self) -> bool {
-        self.values.is_empty() && self.bindings.is_empty()
-    }
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct LightingState {
-    pub effects: Vec<EffectInfo>,
-    pub applied: Option<Look>,
-    /// What the keyboard's flash holds; `None` when unknown or unreadable.
-    pub saved: Option<Look>,
-    pub dynamic_lighting: bool,
-    /// The lamps are handed to Windows.
-    pub delegated: bool,
-    pub custom: Option<BTreeMap<u8, Rgb>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct ProfileView {
-    pub id: u32,
-    pub name: String,
-    pub slot: Option<u8>,
-    /// Differs from its slot.
-    pub unsaved: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct ProfilesView {
-    pub profiles: Vec<ProfileView>,
-    pub loaded: Option<u32>,
-    /// The slot the keyboard starts with without the app.
-    pub startup: Option<u8>,
-    pub free_slot: bool,
 }
 
 pub struct Device {
@@ -453,7 +375,7 @@ impl Device {
             let driver_mode = self.data().driver_mode;
             let (profile, profile_name) = self.data().loaded_profile().map_or((None, None), |p| (Some(p.id), Some(p.name.clone())));
             let spec = self.last_spec;
-            return Status { id: self.id.clone(), device: false, synapse, driver_mode, profile, profile_name, model: spec.map(|d| d.name.clone()), verified: spec.is_none_or(|d| d.verified), analog: spec.map(|d| &d.analog), error };
+            return Status { id: self.id.clone(), device: false, synapse, driver_mode, profile, profile_name, model: spec.map(|d| d.name.clone()), verified: spec.is_none_or(|d| d.verified), analog: spec.map(|d| AnalogInfo::from(&d.analog)), error };
         }
         let (profile, profile_name) = match self.data().loaded_profile() {
             Some(p) if self.synced => (Some(p.id), Some(p.name.clone())),
@@ -466,7 +388,7 @@ impl Device {
         let Some((t, spec)) = &self.control else { unreachable!() };
         let released = should_release_driver_mode(synapse, mode, running) && control::set_hardware_mode(t).is_ok();
         let model = Some(spec.name.clone());
-        let (verified, analog) = (spec.verified, Some(&spec.analog));
+        let (verified, analog) = (spec.verified, Some(AnalogInfo::from(&spec.analog)));
         if released {
             self.ram = None;
             self.restore();
