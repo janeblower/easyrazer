@@ -273,6 +273,20 @@ fn pressed(o: Output) -> Option<Output> {
     }
 }
 
+/// The release of a key or button a macro holds.
+fn lifted(o: Output) -> Output {
+    match o {
+        Output::Key { key, .. } => Output::Key { key, down: false },
+        Output::Mouse { button, .. } => Output::Mouse { button, down: false },
+        o => o,
+    }
+}
+
+/// What `key` may hold down in plain typing: itself, or nothing.
+fn plain_action(key: u8, a: Action) -> bool {
+    a == Action::Disabled || a == binding::factory(key)
+}
+
 /// Which keys of a snap group may type.
 enum Want {
     Held,
@@ -296,12 +310,14 @@ pub struct Engine {
     order: Vec<Vec<u8>>,
     /// Off when keys go out as a real keyboard: Windows repeats them itself.
     repeats: bool,
+    /// Each key types itself or nothing: no bindings, macros, Fn layer or media keys.
+    plain: bool,
 }
 
 impl Engine {
     pub fn new(cfg: Config) -> Self {
         let order = vec![Vec::new(); cfg.snap.len()];
-        Self { cfg, keys: [KeyState::default(); 256], held: Vec::new(), repeat: None, plays: Vec::new(), lead: None, shown: (0, false), game: false, order, repeats: true }
+        Self { cfg, keys: [KeyState::default(); 256], held: Vec::new(), repeat: None, plays: Vec::new(), lead: None, shown: (0, false), game: false, order, repeats: true, plain: false }
     }
 
     pub fn set_config(&mut self, cfg: Config) {
@@ -320,9 +336,36 @@ impl Engine {
         self.repeats = on;
     }
 
+    /// Types only what the keys are while `on`, for windows and desktops above the user's own:
+    /// a binding there could type what the user never would, such as Alt+Y on a UAC prompt.
+    /// Returns the releases of what keys hold down that they would not type themselves.
+    pub fn set_plain(&mut self, on: bool) -> Vec<Output> {
+        let mut out = Vec::new();
+        if self.plain == on {
+            return out;
+        }
+        self.plain = on;
+        if !on {
+            return out;
+        }
+        for (id, k) in self.keys.iter_mut().enumerate() {
+            if let Some(a) = k.sent.filter(|&a| !plain_action(id as u8, a)) {
+                k.sent = None;
+                release(a, &mut out);
+            }
+        }
+        if self.repeat.is_some_and(|(key, _)| self.keys[key as usize].sent.is_none()) {
+            self.repeat = None;
+        }
+        for p in self.plays.drain(..) {
+            out.extend(p.held.into_iter().rev().map(lifted));
+        }
+        out
+    }
+
     pub fn feed_depth(&mut self, depth: &[u8; 256], now: Instant) -> Vec<Output> {
         let mut out = Vec::new();
-        let fn_held = self.held.contains(&RAZER_FN);
+        let fn_held = self.held.contains(&RAZER_FN) && !self.plain;
         for (id, &d) in depth.iter().enumerate().skip(1) {
             let k = &mut self.keys[id];
             // A key keeps the layer it went down in until it is up again.
@@ -426,6 +469,11 @@ impl Engine {
         }
         let action = if key == FN || (self.game && key == LEFT_WIN) {
             Action::Disabled
+        } else if self.plain {
+            match self.cfg.bind[key as usize] {
+                Some(Action::Disabled) => Action::Disabled,
+                _ => binding::factory(key),
+            }
         } else if k.fn_layer {
             match self.cfg.fn_bind[key as usize].unwrap_or(binding::factory(key)) {
                 Action::System { action } => {
@@ -482,6 +530,10 @@ impl Engine {
     }
 
     pub fn feed_razer(&mut self, codes: &[u8]) -> Vec<Output> {
+        if self.plain {
+            self.held = codes.to_vec();
+            return Vec::new();
+        }
         let out = codes.iter().filter(|c| !self.held.contains(c)).filter_map(|&c| media(c)).map(Output::Media).collect();
         self.held = codes.to_vec();
         out
@@ -522,11 +574,7 @@ impl Engine {
             release(a, &mut out);
         }
         for p in self.plays.drain(..) {
-            out.extend(p.held.into_iter().rev().map(|o| match o {
-                Output::Key { key, .. } => Output::Key { key, down: false },
-                Output::Mouse { button, .. } => Output::Mouse { button, down: false },
-                o => o,
-            }));
+            out.extend(p.held.into_iter().rev().map(lifted));
         }
         self.repeat = None;
         out
@@ -1264,6 +1312,77 @@ mod tests {
         let out = e.feed_depth(&depth(&[(A, 150), (D, 150)]), t);
         assert_eq!(out, [key(D, true)]);
         assert!(e.feed_depth(&depth(&[(A, 150), (D, 150)]), t).is_empty());
+    }
+
+    #[test]
+    fn plain_typing_ignores_bindings_but_keeps_disabled_keys() {
+        let remap = Action::Key { key: C, mods: 0x04 };
+        let mut e = bound(&[(A, remap), (S, Action::Media { media: Media::VolumeUp }), (D, Action::Disabled)]);
+        let t = Instant::now();
+        assert!(e.set_plain(true).is_empty(), "nothing was held");
+        assert_eq!(e.feed_depth(&depth(&[(A, 150), (S, 150), (D, 150)]), t), [key(A, true), key(S, true)]);
+        assert_eq!(e.feed_depth(&depth(&[]), t), [key(A, false), key(S, false)]);
+    }
+
+    #[test]
+    fn plain_typing_has_no_macros_fn_layer_or_media_keys() {
+        let mut e = with_macro(MacroMode::Times, 1);
+        e.cfg.fn_bind[S as usize] = Some(Action::Key { key: D, mods: 0 });
+        let t = Instant::now();
+        e.set_plain(true);
+        assert_eq!(step_at(&mut e, t, Some(true)), [key(A, true)], "the macro key types itself");
+        step_at(&mut e, t, Some(false));
+        assert!(e.feed_razer(&[0x55]).is_empty(), "Play/Pause");
+        e.feed_razer(&[RAZER_FN]);
+        assert_eq!(e.feed_depth(&depth(&[(PAUSE, 150), (S, 150)]), t), [key(S, true), key(PAUSE, true)]);
+        assert_eq!(e.feed_depth(&depth(&[]), t), [key(S, false), key(PAUSE, false)]);
+    }
+
+    #[test]
+    fn plain_typing_keeps_snap_tap_rapid_trigger_and_repeat() {
+        let (mut e, t) = (snapped(&[A, D], SnapRule::Last), Instant::now());
+        e.cfg.bind[A as usize] = Some(Action::Key { key: C, mods: 0 });
+        e.cfg.rapid[D as usize] = RT10;
+        e.set_plain(true);
+        assert_eq!(e.feed_depth(&depth(&[(A, 150)]), t), [key(A, true)]);
+        assert_eq!(e.feed_depth(&depth(&[(A, 150), (D, 150)]), t), [key(A, false), key(D, true)]);
+        assert_eq!(e.feed_depth(&depth(&[(A, 150), (D, 135)]), t), [key(D, false), key(A, true)], "Rapid Trigger");
+        assert_eq!(e.tick(at(t, 500)), [key(A, true)], "repeat");
+    }
+
+    #[test]
+    fn entering_plain_typing_lifts_only_what_a_key_would_not_type_itself() {
+        let mouse = Action::Mouse { button: Mouse::Left };
+        let mut e = bound(&[(S, Action::Key { key: C, mods: 0x01 }), (D, mouse)]);
+        let t = Instant::now();
+        e.feed_depth(&depth(&[(A, 150), (S, 150), (D, 150)]), t);
+        let lifted = e.set_plain(true);
+        assert_eq!(lifted, [key(C, false), key(CTRL, false), Output::Mouse { button: Mouse::Left, down: false }]);
+        assert!(e.tick(at(t, 500)).is_empty(), "the remapped key no longer repeats");
+        assert!(e.feed_depth(&depth(&[(A, 150), (S, 150), (D, 150)]), t).is_empty(), "held keys wait for their release");
+        assert_eq!(e.feed_depth(&depth(&[]), t), [key(A, false)]);
+        assert!(e.set_plain(true).is_empty(), "already plain");
+    }
+
+    #[test]
+    fn entering_plain_typing_stops_a_playing_macro() {
+        let mut e = with_macro(MacroMode::Hold, 1);
+        let t = Instant::now();
+        assert_eq!(step_at(&mut e, t, Some(true)), [key(C, true)]);
+        assert_eq!(e.set_plain(true), [key(C, false)]);
+        assert!(e.tick(at(t, 50)).is_empty());
+        assert_eq!(e.deadline(), None);
+    }
+
+    #[test]
+    fn leaving_plain_typing_keeps_held_keys_and_brings_bindings_back() {
+        let mut e = bound(&[(S, Action::Key { key: C, mods: 0 })]);
+        let t = Instant::now();
+        e.set_plain(true);
+        assert_eq!(e.feed_depth(&depth(&[(A, 150), (S, 150)]), t), [key(A, true), key(S, true)]);
+        assert!(e.set_plain(false).is_empty());
+        assert_eq!(e.feed_depth(&depth(&[]), t), [key(A, false), key(S, false)], "released as pressed");
+        assert_eq!(e.feed_depth(&depth(&[(S, 150)]), t), [key(C, true)]);
     }
 
     #[test]

@@ -1006,6 +1006,13 @@ impl Device {
         }
     }
 
+    /// Types only what the keys are while `on`; see `Backend::set_plain`.
+    pub fn set_plain(&mut self, on: bool) {
+        if let Some(e) = &self.engine {
+            e.set_plain(on);
+        }
+    }
+
     /// Brings the engine in line with `set_parked`.
     pub fn park_changed(&mut self) {
         self.sync_engine();
@@ -1306,6 +1313,17 @@ static BLOCKED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn set_blocked(blocked: bool) {
     BLOCKED.store(blocked, Ordering::Relaxed);
+}
+
+static PLAIN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_plain(on: bool) {
+    PLAIN.store(on, Ordering::Relaxed);
+}
+
+/// Whether engines started now type only what the keys are.
+pub(crate) fn plain() -> bool {
+    PLAIN.load(Ordering::Relaxed)
 }
 
 pub fn send_input_allowed() -> bool {
