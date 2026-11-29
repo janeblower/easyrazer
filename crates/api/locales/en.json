@@ -37,7 +37,12 @@
     "devBuild": "This is a development build; the latest release is {version}",
     "failed": "Could not check: {error}",
     "download": "Download",
-    "dismiss": "Hide"
+    "dismiss": "Hide",
+    "install": "Update now",
+    "downloading": "Downloading the update… {percent}%",
+    "verifying": "Checking the update…",
+    "installing": "Installing: EasyRazer restarts and the window opens again",
+    "installFailed": "Could not update: {error}"
   },
   "common": {
     "selectAll": "Select all",

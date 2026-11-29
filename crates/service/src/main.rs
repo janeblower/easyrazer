@@ -11,10 +11,11 @@ mod scm;
 mod sessions;
 mod sys;
 mod tray;
+mod update;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: easyrazer-service <run|--console|install|uninstall|start|stop|ping|drivers <install|uninstall|restore>>";
+const USAGE: &str = "usage: easyrazer-service <run|--console|install|uninstall|start|stop|ping|update|drivers <install|uninstall|restore>>";
 
 fn main() -> ExitCode {
     let command = std::env::args().nth(1);
@@ -26,6 +27,7 @@ fn main() -> ExitCode {
         Some("start") => scm::start(),
         Some("stop") => scm::stop(),
         Some("ping") => ping(),
+        Some("update") => update(),
         Some("drivers") => match drivers(std::env::args().nth(2).as_deref()) {
             Some(result) => result.map_err(std::io::Error::other),
             None => {
@@ -57,6 +59,31 @@ fn drivers(action: Option<&str>) -> Option<Result<(), String>> {
         "restore" => drivers::restore(),
         _ => return None,
     })
+}
+
+/// Asks the service to install the latest release and prints how it goes; needs an elevated
+/// prompt, like the window's button.
+fn update() -> std::io::Result<()> {
+    use easyrazer_api::dto::UpdateStage;
+    use easyrazer_api::{Api, Client, Event, Notice, Options, PIPE_NAME, Role, Trust};
+    let options = Options {
+        name: PIPE_NAME.into(),
+        role: Role::Launcher,
+        version: run::VERSION.into(),
+        trust: Trust::Service,
+    };
+    let (client, notices) = Client::connect(options)?;
+    client.install_update().map_err(std::io::Error::other)?;
+    while let Some(notice) = notices.recv() {
+        let Notice::Event(Event::Update(stage)) = notice else { continue };
+        println!("{stage:?}");
+        match stage {
+            UpdateStage::Installing => return Ok(()),
+            UpdateStage::Failed(e) => return Err(std::io::Error::other(e)),
+            _ => {}
+        }
+    }
+    Err(std::io::Error::other("the service went away"))
 }
 
 /// Checks the installed service answers, at which level it sees this process, and that it

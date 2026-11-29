@@ -342,6 +342,7 @@ impl App {
             Event::LanguageChanged => {
                 self.lang = service_lang(self.jobs.service());
                     }
+            Event::Update(stage) => crate::updates::on_stage(self, stage),
             Event::Error(message) => self.show_error(message),
             // The service woke this window for a second start of the launcher.
             Event::Activate => ACTIVATE_REQUESTED.store(true, Ordering::Relaxed),

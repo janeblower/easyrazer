@@ -37,7 +37,12 @@
     "devBuild": "Это сборка для разработки; последний релиз — {version}",
     "failed": "Не удалось проверить: {error}",
     "download": "Скачать",
-    "dismiss": "Скрыть"
+    "dismiss": "Скрыть",
+    "install": "Обновить",
+    "downloading": "Скачиваю обновление… {percent}%",
+    "verifying": "Проверяю обновление…",
+    "installing": "Установка: EasyRazer перезапустится, окно откроется снова",
+    "installFailed": "Не удалось обновить: {error}"
   },
   "common": {
     "selectAll": "Выделить все",

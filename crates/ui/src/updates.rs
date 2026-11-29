@@ -2,6 +2,8 @@
 
 use std::time::{Duration, Instant};
 
+use easyrazer_api::dto::UpdateStage;
+use easyrazer_api::Api;
 use easyrazer_sys::links::Link;
 use easyrazer_sys::updates;
 use egui::{RichText, Stroke, Ui};
@@ -30,6 +32,8 @@ pub struct Updates {
     outcome: Option<Outcome>,
     /// The version whose notice was hidden; a later one shows again.
     dismissed: Option<String>,
+    /// How far the service's install has got, while it runs or after it failed.
+    install: Option<UpdateStage>,
 }
 
 pub fn outcome(latest: Result<String, String>, current: &str) -> Outcome {
@@ -88,26 +92,67 @@ pub fn status(app: &App) -> Option<String> {
     })
 }
 
+/// Asks the service to install the latest release; it picks and checks the installer itself.
+fn install(app: &mut App) {
+    app.updates.install = Some(UpdateStage::Downloading { done: 0, total: 0 });
+    app.jobs.run(
+        |service| service.install_update(),
+        |app, result| {
+            if let Err(e) = result {
+                app.updates.install = Some(UpdateStage::Failed(e));
+            }
+        },
+    );
+}
+
+/// A report of the service's install, from its event.
+pub fn on_stage(app: &mut App, stage: UpdateStage) {
+    app.updates.install = Some(stage);
+}
+
+/// The install's state in words; `None` while there is nothing to say, or after a failure,
+/// which the notice shows next to the button to try again.
+fn progress(app: &App) -> Option<String> {
+    Some(match app.updates.install.as_ref()? {
+        UpdateStage::Downloading { done, total } if *total > 0 => app.tf("updates.downloading", &[("percent", &(done * 100 / total).to_string())]),
+        UpdateStage::Downloading { .. } => app.tf("updates.downloading", &[("percent", "0")]),
+        UpdateStage::Verifying => app.t("updates.verifying"),
+        UpdateStage::Installing => app.t("updates.installing"),
+        UpdateStage::Failed(_) => return None,
+    })
+}
+
 /// The notice over every tab while a newer release is out and not hidden.
 pub fn banner(app: &mut App, ui: &mut Ui) {
     let Some(Outcome::Newer(version)) = app.updates.outcome.clone() else { return };
     if app.updates.dismissed.as_ref() == Some(&version) {
         return;
     }
-    let text = app.tf("updates.available", &[("version", &version)]);
-    let (download, dismiss) = (app.t("updates.download"), app.t("updates.dismiss"));
+    let working = progress(app);
+    let text = match (&working, &app.updates.install) {
+        (Some(working), _) => working.clone(),
+        (None, Some(UpdateStage::Failed(e))) => app.tf("updates.installFailed", &[("error", e)]),
+        _ => app.tf("updates.available", &[("version", &version)]),
+    };
+    let (download, dismiss, update) = (app.t("updates.download"), app.t("updates.dismiss"), app.t("updates.install"));
     egui::Frame::new().fill(theme::PANEL).stroke(Stroke::new(1.0, theme::ACCENT)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::symmetric(16, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.label(RichText::new(text).color(theme::ACCENT));
+            if working.is_some() {
+                return;
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if widgets::button(ui, &dismiss, true).clicked() {
                     app.updates.dismissed = Some(version.clone());
                 }
-                if widgets::primary(ui, &download, true).clicked()
+                if widgets::button(ui, &download, true).clicked()
                     && let Err(e) = crate::helper::open_link(Link::LatestRelease)
                 {
                     app.show_error(e);
+                }
+                if widgets::primary(ui, &update, true).clicked() {
+                    install(app);
                 }
             });
         });
