@@ -3,6 +3,8 @@
 #[macro_use]
 mod log;
 mod data;
+mod handler;
+mod hub;
 mod run;
 mod scm;
 mod sys;

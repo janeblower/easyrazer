@@ -129,6 +129,12 @@ fn medium_client_is_denied_high_requests() {
     assert_eq!(client.level(), Some(Level::Medium));
     assert_eq!(client.ping().unwrap(), "pong");
     assert_eq!(client.echo_high("x".into()).unwrap_err(), ACCESS_DENIED);
+    assert_eq!(client.set_language("ru".into()).unwrap_err(), ACCESS_DENIED);
+    assert_eq!(
+        client.set_driver_mode("k".into(), true).unwrap_err(),
+        ACCESS_DENIED
+    );
+    assert_eq!(client.devices().unwrap_err(), ACCESS_DENIED);
 }
 
 #[test]

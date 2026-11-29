@@ -272,7 +272,8 @@ impl App {
         let Some(path) = rfd::FileDialog::new().set_file_name(format!("{name}.easyrazer.json")).add_filter("EasyRazer", &["json"]).save_file() else {
             return;
         };
-        self.jobs.run(move |b| b.export_profile(&id, profile, &path), move |app, r| match r {
+        let write = move |b: &Backend| b.export_profile(&id, profile).and_then(|text| std::fs::write(&path, text).map_err(|e| e.to_string()));
+        self.jobs.run(write, move |app, r| match r {
             Ok(()) => app.message = app.tf("profiles.exported", &[("name", &name)]),
             Err(e) => app.show_error(e),
         });
@@ -282,7 +283,8 @@ impl App {
         let Some(id) = self.keyboard.clone() else { return };
         let Some(path) = rfd::FileDialog::new().add_filter("EasyRazer", &["json"]).pick_file() else { return };
         let worker_id = id.clone();
-        self.jobs.run(move |b| b.import_profile(&worker_id, &path), move |app, r: Result<ImportView, String>| match r {
+        let read = move |b: &Backend| read_profile(&path).and_then(|text| b.import_profile(&worker_id, &text));
+        self.jobs.run(read, move |app, r: Result<ImportView, String>| match r {
             Ok(v) if app.ours(Some(&id)) => {
                 app.profiles = Some(v.view);
                 let n = v.dropped.to_string();
@@ -446,6 +448,21 @@ impl App {
             },
         );
     }
+}
+
+
+/// A profile file is a few kilobytes; a larger one is not ours and would not fit a request.
+const PROFILE_LIMIT: u64 = 512 * 1024;
+
+fn read_profile(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut text = String::new();
+    file.take(PROFILE_LIMIT + 1).read_to_string(&mut text).map_err(|e| e.to_string())?;
+    if text.len() as u64 > PROFILE_LIMIT {
+        return Err(format!("{} is not a profile file", path.display()));
+    }
+    Ok(text)
 }
 
 #[cfg(test)]

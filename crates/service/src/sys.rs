@@ -420,6 +420,61 @@ pub fn on_ctrl_c(callback: impl Fn() + Send + Sync + 'static) -> io::Result<()> 
     })
 }
 
+/// The session on the physical console; `None` while it is switching between sessions.
+pub fn console_session() -> Option<u32> {
+    // SAFETY: takes no arguments and only reads the current state.
+    let session =
+        unsafe { windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId() };
+    (session != u32::MAX).then_some(session)
+}
+
+/// Enables `name`, such as `SeShutdownPrivilege`, in this process's token; it must hold it.
+pub fn enable_privilege(name: &str) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::{ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE};
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let mut privileges = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: Default::default(),
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+    // SAFETY: the name is NUL-terminated and the LUID is a live field.
+    check(unsafe {
+        LookupPrivilegeValueW(
+            ptr::null(),
+            name.as_ptr(),
+            &mut privileges.Privileges[0].Luid,
+        )
+    })?;
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: the pseudo handle needs no closing; `token` receives a handle we own.
+    check(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token) })?;
+    // SAFETY: the handle was just opened and is owned from here on.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    // SAFETY: `privileges` is a valid TOKEN_PRIVILEGES with one entry; no previous state asked.
+    check(unsafe {
+        AdjustTokenPrivileges(
+            token.as_raw_handle(),
+            0,
+            &privileges,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    })?;
+    // SAFETY: reads the calling thread's last error, set by the call just made.
+    match unsafe { GetLastError() } {
+        ERROR_NOT_ALL_ASSIGNED => Err(io::Error::from_raw_os_error(ERROR_NOT_ALL_ASSIGNED as i32)),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

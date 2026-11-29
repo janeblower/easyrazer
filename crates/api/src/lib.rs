@@ -9,6 +9,7 @@ pub mod frame;
 pub mod gamepad;
 pub mod i18n;
 pub mod layout;
+mod methods;
 mod notices;
 mod pipe;
 mod server;
@@ -17,6 +18,7 @@ pub mod settings;
 mod transport_tests;
 
 pub use client::{Client, Notice, Notices, Options, Trust};
+pub use methods::{Api, Handler, Request, dispatch};
 pub use pipe::PIPE_SDDL;
 pub use server::{Peer, Server, Subscription};
 
@@ -185,13 +187,6 @@ pub enum Helper {
 pub enum TrayCmd {
     Lock,
     Quit,
-}
-
-api! {
-    /// Answers "pong": the service is there and talks to this client.
-    medium fn ping() -> String;
-    /// Returns `text`; for checking that only High clients get through.
-    high fn echo_high(text: String) -> String;
 }
 
 #[cfg(test)]

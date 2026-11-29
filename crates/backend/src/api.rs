@@ -24,7 +24,7 @@ use crate::boards::{self, Boards, DevicesView, Hooks};
 use crate::device::{self, Device, HypershiftEdits, LightingState, MacroState, ProfilesView, Status, Written, mm};
 use crate::engine::{self, Sink};
 use crate::settings::{self, CloseAction, DevPanel, DevTraffic, DevWindow, Settings, Shared};
-use crate::{autostart, dev, focus, gamepad, i18n, wake, wheel};
+use crate::{dev, focus, gamepad, i18n, wake, wheel};
 
 pub struct Backend {
     pub settings: Shared,
@@ -165,6 +165,9 @@ impl Backend {
     }
 
     fn watch_focus(self: &Arc<Self>) {
+        if !device::send_input_allowed() {
+            return;
+        }
         let blocked = focus::watch();
         let me = self.clone();
         std::thread::spawn(move || {
@@ -436,18 +439,8 @@ impl Backend {
         }
     }
 
-    pub fn set_autostart(&self, on: bool) -> Result<(), String> {
-        let r = autostart::set(on);
-        // The tray shows the registry's answer, whatever came of the write.
-        self.emit(Event::SettingsChanged);
-        r
-    }
-
-    /// Any answer to the first-run question is final; a failed registry write leaves it unanswered.
-    pub fn autostart_answered(&self, on: bool) -> Result<(), String> {
-        if on {
-            self.set_autostart(true)?;
-        }
+    /// The first-run autostart question has been answered; the window writes the answer itself.
+    pub fn autostart_offered(&self) -> Result<(), String> {
         self.update_settings(|s| s.autostart_offered = true)
     }
 
@@ -552,15 +545,15 @@ impl Backend {
         self.with_profiles(id, |d| d.write_profile(profile))
     }
 
-    pub fn export_profile(&self, id: &str, profile: u32, path: &std::path::Path) -> Result<(), String> {
+    pub fn export_profile(&self, id: &str, profile: u32) -> Result<String, String> {
         let dev = self.device(id)?;
-        lock(&dev).export_profile(profile, path)
+        lock(&dev).export_profile(profile)
     }
 
-    pub fn import_profile(&self, id: &str, path: &std::path::Path) -> Result<ImportView, String> {
+    pub fn import_profile(&self, id: &str, text: &str) -> Result<ImportView, String> {
         let dev = self.device(id)?;
         let mut d = lock(&dev);
-        let got = d.import_profile(path)?;
+        let got = d.import_profile(text)?;
         Ok(ImportView { view: d.profiles_view(), name: got.name, dropped: got.dropped })
     }
 

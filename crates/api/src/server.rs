@@ -10,7 +10,7 @@ use crate::{
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -26,6 +26,11 @@ const MAX_GREETING: usize = 4;
 const MAX_CALLS: usize = 16;
 const MAX_SERVER_CALLS: usize = 64;
 const QUEUE: usize = 4096;
+/// Stream events stop being queued once this many events wait, leaving the rest of the queue
+/// to events that are not replaced by newer ones.
+const STREAM_ROOM: usize = QUEUE / 2;
+/// A client whose queue stays full this long is cut off.
+const STALL: Duration = Duration::from_secs(5);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// A client that stops reading loses its connection instead of holding the slot.
 const WRITE_TIMEOUT_MS: u32 = 10_000;
@@ -56,6 +61,10 @@ struct Connection {
     peer: Peer,
     subscription: Subscription,
     queue: SyncSender<ServerMsg>,
+    /// Events queued and not written yet.
+    backlog: Arc<AtomicUsize>,
+    full_since: Option<Instant>,
+    pipe: Arc<Pipe>,
 }
 
 #[derive(Default)]
@@ -113,11 +122,38 @@ impl Server {
         })
     }
 
-    /// Queues `event` for every connection `to` picks, dropping it where the queue is full.
+    /// Queues `event` for every connection `to` picks; see `deliver`.
     pub fn broadcast(&self, event: crate::Event, to: impl Fn(&Peer, Subscription) -> bool) {
-        for connection in lock(&self.shared.connections).values() {
-            if to(&connection.peer, connection.subscription) {
-                let _ = connection.queue.try_send(ServerMsg::Event(event.clone()));
+        self.deliver(|peer, subscription| to(peer, subscription).then(|| event.clone()));
+    }
+
+    /// Queues for every connection the event `make` gives it, if any. Stream events are dropped
+    /// first when a client falls behind, other events once its queue is full, and a client
+    /// whose queue stays full for 5 s is cut off.
+    pub fn deliver(&self, make: impl Fn(&Peer, Subscription) -> Option<crate::Event>) {
+        let now = Instant::now();
+        for connection in lock(&self.shared.connections).values_mut() {
+            let Some(event) = make(&connection.peer, connection.subscription) else {
+                continue;
+            };
+            if event.is_stream() && connection.backlog.load(Ordering::Acquire) >= STREAM_ROOM {
+                continue;
+            }
+            // Counted before it is queued: the writer may take it off at once.
+            connection.backlog.fetch_add(1, Ordering::AcqRel);
+            let sent = connection.queue.try_send(ServerMsg::Event(event));
+            if sent.is_err() {
+                connection.backlog.fetch_sub(1, Ordering::AcqRel);
+            }
+            match sent {
+                Ok(()) => connection.full_since = None,
+                Err(TrySendError::Full(_)) => {
+                    let since = *connection.full_since.get_or_insert(now);
+                    if now.duration_since(since) > STALL {
+                        connection.pipe.disconnect();
+                    }
+                }
+                Err(TrySendError::Disconnected(_)) => {}
             }
         }
     }
@@ -396,6 +432,7 @@ fn serve(shared: &Arc<Shared>, pipe: Arc<Pipe>, accepted: u64) -> io::Result<()>
     }
     let _close = Disconnect(pipe.clone());
     let (queue, outgoing) = mpsc::sync_channel(QUEUE);
+    let backlog = Arc::new(AtomicUsize::new(0));
     let id = shared.next.fetch_add(1, Ordering::Relaxed);
     {
         let mut connections = lock(&shared.connections);
@@ -404,6 +441,9 @@ fn serve(shared: &Arc<Shared>, pipe: Arc<Pipe>, accepted: u64) -> io::Result<()>
             peer: peer.clone(),
             subscription: Subscription::default(),
             queue: queue.clone(),
+            backlog: backlog.clone(),
+            full_since: None,
+            pipe: pipe.clone(),
         };
         connections.insert(id, connection);
     }
@@ -416,6 +456,9 @@ fn serve(shared: &Arc<Shared>, pipe: Arc<Pipe>, accepted: u64) -> io::Result<()>
                 let mut writer = Writer(pipe.clone());
                 let mut buffer = Vec::new();
                 for msg in outgoing {
+                    if matches!(msg, ServerMsg::Event(_)) {
+                        backlog.fetch_sub(1, Ordering::AcqRel);
+                    }
                     if frame::write_with(&mut writer, &msg, SERVER_LIMIT, &mut buffer).is_err() {
                         pipe.disconnect();
                         return;

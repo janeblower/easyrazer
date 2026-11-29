@@ -126,7 +126,7 @@ fn app_group(app: &mut App, ui: &mut Ui, s: &AppSettings) {
     });
     row(ui, &app.t("settings.autostart"), Some(&app.t("settings.hints.autostart")), SWITCH, |ui| {
         if let Some(on) = switch(ui, easyrazer_backend::autostart::enabled(), true) {
-            set(app, move |b| b.set_autostart(on));
+            app.settings_message = app.set_autostart(on).err().unwrap_or_default();
         }
     });
 }

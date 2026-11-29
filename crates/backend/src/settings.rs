@@ -287,11 +287,19 @@ impl DeviceData {
     }
 }
 
+static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Keeps the settings in `dir` instead of `%APPDATA%\EasyRazer`, as the service does with its
+/// data directory. Set before the first load; later calls are ignored.
+pub fn use_dir(dir: PathBuf) {
+    let _ = DIR.set(dir);
+}
+
 pub fn dir() -> Option<PathBuf> {
     #[cfg(test)]
     return Some(TEST_DIR.with(|d| d.0.clone()));
     #[cfg(not(test))]
-    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("EasyRazer"))
+    DIR.get().cloned().or_else(|| std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("EasyRazer")))
 }
 
 /// Every test thread saves into a directory of its own, removed when the thread ends.

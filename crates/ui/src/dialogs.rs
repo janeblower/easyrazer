@@ -166,7 +166,9 @@ fn ask(app: &mut App, ctx: &egui::Context, d: Dialog) -> Option<Dialog> {
             match widgets::modal(ctx, "autostart", &t("dialogs.autostart.title"), |ui| widgets::para(ui, &text), |ui| yes_no(ui, &yes, &no)) {
                 Answer::Open => return Some(Dialog::Autostart),
                 Answer::Pick(on) => {
-                    if let Err(e) = app.jobs.backend().autostart_answered(on) {
+                    // Any answer is final; a failed registry write leaves the question open.
+                    let answered = if on { app.set_autostart(true) } else { Ok(()) };
+                    if let Err(e) = answered.and_then(|()| app.jobs.backend().autostart_offered()) {
                         app.show_error(e);
                     }
                 }

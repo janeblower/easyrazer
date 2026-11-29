@@ -1,7 +1,7 @@
 //! Owns the keyboard connection: opening, reconnecting, Synapse detection, device mode.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -108,7 +108,7 @@ impl Device {
             last_spec: None,
             restore_error: None,
             engine: None,
-            blocked: false,
+            blocked: !send_input_allowed(),
             gamepad_requested: false,
             gamepad: Arc::new(Mutex::new(crate::gamepad::Runtime::new())),
             ram: None,
@@ -649,18 +649,17 @@ impl Device {
         self.restore();
     }
 
-    pub fn export_profile(&self, profile: u32, path: &Path) -> Result<(), String> {
+    /// The text of a profile file; the window writes it where the user picked.
+    pub fn export_profile(&self, profile: u32) -> Result<String, String> {
         let file = transfer::export(self.data(), profile).ok_or_else(|| self.msg("backend.noProfile"))?;
-        let text = crate::stored::to_text(&file)?;
-        std::fs::write(path, text).map_err(|e| e.to_string())
+        crate::stored::to_text(&file)
     }
 
     /// Adds the profile to the list; it is neither loaded nor written until the user does that.
-    pub fn import_profile(&mut self, path: &Path) -> Result<transfer::Imported, String> {
+    pub fn import_profile(&mut self, text: &str) -> Result<transfer::Imported, String> {
         self.data_mut()?;
         let lang = self.lang();
-        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        let got = transfer::parse(&text).and_then(|f| transfer::import(&mut self.data, f));
+        let got = transfer::parse(text).and_then(|f| transfer::import(&mut self.data, f));
         let got = got.map_err(|r| match r {
             transfer::Refused::Format => i18n::t(&lang, "backend.importFormat"),
             transfer::Refused::Broken(e) => i18n::tf(&lang, "backend.importBroken", &[("error", &e)]),
@@ -1265,6 +1264,19 @@ fn engine_config(
         c.rapid[k as usize] = Some(Trigger { press: scale.units(r.press), release: scale.units(r.release), continuous: r.continuous });
     }
     c
+}
+
+static SEND_INPUT: AtomicBool = AtomicBool::new(true);
+
+/// Whether keys may be typed with `SendInput` while the virtual keyboard is not in use. A
+/// service has no user's desktop to type into, so its keyboards fall back to the firmware.
+/// Set before the first keyboard is met.
+pub fn set_send_input(allowed: bool) {
+    SEND_INPUT.store(allowed, Ordering::Relaxed);
+}
+
+pub fn send_input_allowed() -> bool {
+    SEND_INPUT.load(Ordering::Relaxed)
 }
 
 /// Last resort when the process is going down: a keyboard left in driver mode types nothing.

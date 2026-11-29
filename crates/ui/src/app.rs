@@ -10,7 +10,7 @@ use easyrazer_backend::api::KeyView;
 use easyrazer_backend::boards::DevicesView;
 use easyrazer_backend::device::{MacroState, ProfilesView, Status};
 use easyrazer_backend::settings::CloseAction;
-use easyrazer_backend::{Backend, Event, api, i18n};
+use easyrazer_backend::{Backend, Event, api, autostart, i18n};
 use egui::ViewportCommand;
 
 use crate::dialogs::Dialog;
@@ -315,6 +315,14 @@ impl App {
         }
     }
 
+    /// Starts the app with Windows or stops it; the registry is the user's, so the window writes it.
+    pub fn set_autostart(&mut self, on: bool) -> Result<(), String> {
+        let r = autostart::set(on).map_err(|e| self.tf("backend.autostart", &[("error", &e)]));
+        // The tray shows the registry's answer, whatever came of the write.
+        self.tray.sync_autostart();
+        r
+    }
+
     pub fn quit(&mut self, ctx: &egui::Context) {
         self.quitting = true;
         ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -324,8 +332,8 @@ impl App {
         match a {
             tray::Action::Show => self.show(ctx),
             tray::Action::Autostart => {
-                if let Err(e) = self.jobs.backend().set_autostart(self.tray.autostart_checked()) {
-                    self.show_error(self.tf("backend.autostart", &[("error", &e)]));
+                if let Err(e) = self.set_autostart(self.tray.autostart_checked()) {
+                    self.show_error(e);
                 }
             }
             tray::Action::Quit => self.quit(ctx),
