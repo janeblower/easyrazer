@@ -264,6 +264,9 @@ impl Trays {
                 trays.send_units();
             }
         });
+        let guard = Arc::downgrade(&self.watchers);
+        self.backend
+            .plain_while(move || guard.upgrade().is_none_or(|w| w.unsettled()));
         let changed = Arc::downgrade(self);
         self.watchers.on_change(move || {
             if let Some(trays) = changed.upgrade() {
@@ -468,8 +471,13 @@ impl Trays {
     /// A message from `peer`; only the helper and the watcher the service started are heard,
     /// each about its own.
     pub fn helper(&self, peer: &Peer, msg: Helper) {
-        if let Helper::Desktop { secure, elevated } = msg {
-            self.watchers.report(peer, secure, elevated);
+        if let Helper::Desktop {
+            secure,
+            elevated,
+            steady_ms,
+        } = msg
+        {
+            self.watchers.report(peer, secure, elevated, steady_ms);
             return;
         }
         // Anyone may write these; saying so in the log would only let them fill it.
@@ -488,7 +496,7 @@ impl Trays {
                 // Volume keys are no key of the keyboard's own: none where only those type.
                 if console
                     && notches != 0
-                    && !self.privileged()
+                    && !self.unsafe_now()
                     && self.notches_allowed(peer.session, notches)
                 {
                     wheel::volume(unit, i16::from(notches));
@@ -587,6 +595,11 @@ impl Trays {
         self.watchers.privileged(|| self.desktop.secure())
     }
 
+    /// `privileged`, or the foreground just changed: what holds for each output right now.
+    fn unsafe_now(&self) -> bool {
+        self.watchers.unsettled() || self.desktop.secure()
+    }
+
     /// Tells the engine what it may type, by the watcher's word and the console's helper.
     pub fn apply(&self) {
         let now = modes(self.privileged(), self.console_helper().is_some());
@@ -633,7 +646,7 @@ impl Trays {
     fn keys(&self, out: &[Output]) {
         let Some(pid) = *lock(&self.told) else { return };
         let presses = out.iter().any(|o| releases_only(&[*o]).is_empty());
-        let out = if presses && self.privileged() {
+        let out = if presses && self.unsafe_now() {
             releases_only(out)
         } else {
             out.to_vec()

@@ -544,6 +544,7 @@ fn helper_messages_reach_the_handler_with_the_senders_level() {
     medium.helper(Helper::Desktop {
         secure: false,
         elevated: true,
+        steady_ms: 7,
     });
     medium.helper(Helper::Wheel {
         unit: 3,
@@ -558,7 +559,8 @@ fn helper_messages_reach_the_handler_with_the_senders_level() {
         seen[0].1,
         Helper::Desktop {
             secure: false,
-            elevated: true
+            elevated: true,
+            steady_ms: 7
         }
     );
     assert_eq!(

@@ -18,7 +18,12 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// A watcher that has not reported for this long is taken as stuck.
-const STALE: Duration = Duration::from_millis(4 * HEARTBEAT.as_millis() as u64);
+const STALE: Duration = Duration::from_millis(3 * HEARTBEAT.as_millis() as u64);
+
+/// After the foreground window or the desktop changes, keys type only themselves this long: a
+/// macro running into a window that just came up must not reach it before the watcher can say
+/// what the window is.
+const SETTLE: Duration = Duration::from_millis(150);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -27,9 +32,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What a watcher last reported, and when.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sight {
+    pub session: u32,
     pub secure: bool,
     pub elevated: bool,
     pub at: Instant,
+    /// When the foreground window or the desktop last changed, as the watcher saw it.
+    pub since: Instant,
 }
 
 /// Whether the engine may type only what the keys are: unless the console's watcher reported
@@ -42,6 +50,13 @@ pub fn privileged(sight: Option<Sight>, now: Instant, secure: impl FnOnce() -> b
         }
         _ => true,
     }
+}
+
+/// `privileged` by the watcher alone, or the scene changed less than `SETTLE` ago: asked before
+/// every output of the engine, so it looks at nothing but the last report.
+pub fn unsettled(sight: Option<Sight>, now: Instant) -> bool {
+    privileged(sight, now, || false)
+        || sight.is_some_and(|s| now.saturating_duration_since(s.since) < SETTLE)
 }
 
 /// `peer` is the watcher this service started in its session: the process, and SYSTEM.
@@ -235,14 +250,18 @@ impl Watchers {
     }
 
     /// A report from `peer`; only the watcher this service started is heard.
-    pub fn report(&self, peer: &Peer, secure: bool, elevated: bool) {
+    pub fn report(&self, peer: &Peer, secure: bool, elevated: bool, steady_ms: u32) {
         if !is_watcher(peer, self.child(peer.session)) {
             return;
         }
+        let at = Instant::now();
+        let steady = Duration::from_millis(steady_ms.into());
         let sight = Sight {
+            session: peer.session,
             secure,
             elevated,
-            at: Instant::now(),
+            at,
+            since: at.checked_sub(steady).unwrap_or(at),
         };
         let old = lock(&self.sights).insert(peer.pid, sight);
         if old.is_none() {
@@ -267,10 +286,20 @@ impl Watchers {
         }
     }
 
-    /// What the console's watcher last reported, if it still runs.
+    /// What the console's watcher last reported. Only a live watcher of this service is heard,
+    /// and its report goes when its connection does.
     fn console_sight(&self) -> Option<Sight> {
-        let pid = self.child(sys::console_session()?)?;
-        lock(&self.sights).get(&pid).copied()
+        let console = sys::console_session()?;
+        lock(&self.sights)
+            .values()
+            .filter(|s| s.session == console)
+            .max_by_key(|s| s.at)
+            .copied()
+    }
+
+    /// `unsettled` for the console now: cheap enough for every output of the engine.
+    pub fn unsettled(&self) -> bool {
+        unsettled(self.console_sight(), Instant::now())
     }
 
     /// Whether keys may now only type themselves; `secure` is the service's own look at the
@@ -299,10 +328,36 @@ mod tests {
 
     fn sight(secure: bool, elevated: bool, at: Instant) -> Option<Sight> {
         Some(Sight {
+            session: 1,
             secure,
             elevated,
             at,
+            since: at - Duration::from_secs(1),
         })
+    }
+
+    #[test]
+    fn keys_type_only_themselves_right_after_the_scene_changes() {
+        let now = Instant::now();
+        let settled = sight(false, false, now);
+        assert!(!unsettled(settled, now));
+        let changed = |ago: u64| {
+            settled.map(|s| Sight {
+                since: now - Duration::from_millis(ago),
+                ..s
+            })
+        };
+        assert!(unsettled(changed(0), now), "a new window");
+        assert!(unsettled(changed(149), now));
+        assert!(!unsettled(changed(150), now), "settled");
+        assert!(unsettled(sight(false, true, now), now), "elevated");
+        assert!(unsettled(None, now), "no watcher");
+        let stale = now - STALE - Duration::from_millis(1);
+        assert!(unsettled(sight(false, false, stale), now), "stale");
+        assert!(
+            !privileged(changed(0), now, || false),
+            "the settling is for the engine's outputs, not the logged mode"
+        );
     }
 
     #[test]

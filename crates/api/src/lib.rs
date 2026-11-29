@@ -199,9 +199,14 @@ impl Event {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Helper {
-    /// From the watcher, on every change and twice a second: whether a secure desktop is up,
-    /// and whether the foreground window is a process above the session user's level.
-    Desktop { secure: bool, elevated: bool },
+    /// From the watcher, on every change and ten times a second: whether a secure desktop is
+    /// up, whether the foreground window is a process above the session user's level or there
+    /// is none, and how long the foreground window and the desktop have stayed the same.
+    Desktop {
+        secure: bool,
+        elevated: bool,
+        steady_ms: u32,
+    },
     /// Notches the keyboard `unit` turned its wheel, up when positive.
     Wheel { unit: u64, notches: i8 },
     /// The user's keyboard repeat setting, as `SystemParametersInfo` gives it: delay 0..=3 and

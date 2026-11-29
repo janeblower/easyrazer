@@ -170,9 +170,15 @@ impl Backend {
         device::set_plain(on);
         let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
             for (_, d) in self.boards.all() {
-                lock(&d).set_plain(on);
+                lock(&d).set_plain();
             }
         }));
+    }
+
+    /// Engines also type only what the keys are whenever `guard` says so, asked before each of
+    /// their outputs, macro steps included: `set_plain` comes a moment later. Set once.
+    pub fn plain_while(&self, guard: impl Fn() -> bool + Send + Sync + 'static) {
+        device::plain_while(guard);
     }
 
     /// Some keyboard is set to driver mode.

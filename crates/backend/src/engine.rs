@@ -315,7 +315,11 @@ fn read(dev: &HidDevice, engine: &Mutex<Engine>, stop: &AtomicBool, sink: &Sink,
             if stop.load(Ordering::SeqCst) {
                 return;
             }
-            pass(&mut e, way.active(), &feed, &buf[..n], now)
+            // Before anything is typed, macro steps included: the context may have turned
+            // privileged since the service last said so.
+            let mut batch = e.set_plain(crate::device::plain());
+            batch.extend(pass(&mut e, way.active(), &feed, &buf[..n], now));
+            batch
         };
         emit(&batch, sink, &mut way, Some(now));
     }
