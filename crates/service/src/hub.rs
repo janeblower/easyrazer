@@ -22,25 +22,46 @@ const STOP_POLL: Duration = Duration::from_millis(200);
 
 /// Sessions whose desktop is locked, from the service's session notices. `secure` of the
 /// design until the desktop watch of D4 replaces it.
-#[derive(Default)]
 pub struct Live {
     locked: Mutex<BTreeSet<u32>>,
 }
 
 impl Live {
+    /// Starts from what Windows says of the console's session now: a service started while it
+    /// is locked gets no notice of that lock.
+    pub fn new() -> Self {
+        let live = Self {
+            locked: Mutex::default(),
+        };
+        if let Some(console) = crate::sys::console_session() {
+            live.recheck(console);
+        }
+        live
+    }
+
+    /// A session Windows says nothing about counts as locked.
+    fn recheck(&self, session: u32) {
+        let mut locked = lock(&self.locked);
+        if crate::sys::session_locked(session) == Some(false) {
+            locked.remove(&session);
+        } else {
+            locked.insert(session);
+        }
+    }
+
     pub fn session_changed(&self, change: &SessionChangeParam) {
         let session = change.notification.session_id;
-        let mut locked = lock(&self.locked);
         match change.reason {
             SessionChangeReason::SessionLock => {
-                locked.insert(session);
+                lock(&self.locked).insert(session);
             }
-            SessionChangeReason::SessionUnlock
-            | SessionChangeReason::SessionLogoff
-            | SessionChangeReason::SessionTerminate => {
-                locked.remove(&session);
+            SessionChangeReason::SessionUnlock => {
+                lock(&self.locked).remove(&session);
             }
-            _ => {}
+            SessionChangeReason::SessionLogoff | SessionChangeReason::SessionTerminate => {
+                lock(&self.locked).remove(&session);
+            }
+            _ => self.recheck(session),
         }
     }
 
@@ -89,16 +110,22 @@ pub struct Pump {
 }
 
 impl Pump {
-    pub fn start(events: Receiver<Event>, server: Weak<Server>, live: Arc<Live>) -> Self {
+    pub fn start(
+        events: Receiver<Event>,
+        server: Weak<Server>,
+        live: Arc<Live>,
+    ) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
             let stop = stop.clone();
             thread::Builder::new()
                 .name("event hub".into())
-                .spawn(move || pump(&events, &server, &live, &stop))
-                .ok()
+                .spawn(move || pump(&events, &server, &live, &stop))?
         };
-        Self { stop, thread }
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
     }
 }
 

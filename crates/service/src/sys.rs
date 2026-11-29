@@ -428,6 +428,44 @@ pub fn console_session() -> Option<u32> {
     (session != u32::MAX).then_some(session)
 }
 
+/// Whether `session`'s desktop is locked; `None` when Windows does not say.
+pub fn session_locked(session: u32) -> Option<bool> {
+    use windows_sys::Win32::System::RemoteDesktop::{
+        WTS_CURRENT_SERVER_HANDLE, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSFreeMemory,
+        WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
+    };
+    let mut buffer = ptr::null_mut();
+    let mut size = 0;
+    // SAFETY: both outputs are live locals; the buffer is freed below with WTSFreeMemory.
+    let ok = unsafe {
+        WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            session,
+            WTSSessionInfoEx,
+            &mut buffer,
+            &mut size,
+        )
+    };
+    if ok == 0 || buffer.is_null() {
+        return None;
+    }
+    let info = (size as usize >= size_of::<WTSINFOEXW>()).then(|| {
+        // SAFETY: the buffer holds a WTSINFOEXW of at least its size, aligned by the allocator.
+        let info = unsafe { &*buffer.cast::<WTSINFOEXW>() };
+        // SAFETY: level 1 is the only member of the union.
+        (info.Level, unsafe {
+            info.Data.WTSInfoExLevel1.SessionFlags
+        })
+    });
+    // SAFETY: the buffer came from WTSQuerySessionInformationW and is freed once.
+    unsafe { WTSFreeMemory(buffer.cast()) };
+    match info? {
+        (1, flags) if flags as u32 == WTS_SESSIONSTATE_LOCK => Some(true),
+        (1, flags) if flags as u32 == WTS_SESSIONSTATE_UNLOCK => Some(false),
+        _ => None,
+    }
+}
+
 /// Enables `name`, such as `SeShutdownPrivilege`, in this process's token; it must hold it.
 pub fn enable_privilege(name: &str) -> io::Result<()> {
     use windows_sys::Win32::Foundation::{ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE};

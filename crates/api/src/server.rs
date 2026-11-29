@@ -96,10 +96,35 @@ impl Server {
     /// Starts serving `name`. Fails if the name is already taken, by an earlier instance of
     /// the service or by a process squatting on it.
     pub fn start(name: &str, version: &str, handler: Arc<dyn Handler>) -> io::Result<Self> {
+        Self::claim(name)?.serve(version, handler)
+    }
+
+    /// Takes the name without accepting anyone yet, so the service starts its engine only
+    /// once the name is surely its own. Clients that open the pipe meanwhile wait for
+    /// `serve`.
+    pub fn claim(name: &str) -> io::Result<Claimed> {
         let stop = Arc::new(Event::new()?);
         let first = Pipe::create(name, PIPE_SDDL, true, stop.clone())?;
-        let shared = Arc::new(Shared {
+        Ok(Claimed {
             name: name.into(),
+            stop,
+            first,
+        })
+    }
+}
+
+/// A pipe name held by `Server::claim`, not served yet.
+pub struct Claimed {
+    name: String,
+    stop: Arc<Event>,
+    first: Pipe,
+}
+
+impl Claimed {
+    pub fn serve(self, version: &str, handler: Arc<dyn Handler>) -> io::Result<Server> {
+        let Claimed { name, stop, first } = self;
+        let shared = Arc::new(Shared {
+            name,
             version: version.into(),
             handler,
             stop,
@@ -116,12 +141,14 @@ impl Server {
                 .name("pipe accept".into())
                 .spawn(move || accept_loop(shared, first))?
         };
-        Ok(Self {
+        Ok(Server {
             shared,
             accept: Some(accept),
         })
     }
+}
 
+impl Server {
     /// Queues `event` for every connection `to` picks; see `deliver`.
     pub fn broadcast(&self, event: crate::Event, to: impl Fn(&Peer, Subscription) -> bool) {
         self.deliver(|peer, subscription| to(peer, subscription).then(|| event.clone()));
@@ -508,7 +535,8 @@ fn serve(shared: &Arc<Shared>, pipe: Arc<Pipe>, accepted: u64) -> io::Result<()>
                     };
                 }
             }
-            ClientMsg::Helper(msg) => shared.handler.helper(&peer, msg),
+            // Until the tray helper exists nobody is trusted to send these.
+            ClientMsg::Helper(_) => shared.client_log("helper message dropped"),
             ClientMsg::Hello { .. } => return Err(protocol("repeated Hello")),
         }
     }

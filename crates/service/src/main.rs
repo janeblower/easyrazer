@@ -59,10 +59,14 @@ fn ping() -> std::io::Result<()> {
     let settings = client.app_settings();
     println!("app_settings: {settings:?}");
     // Writes the settings file without changing it; refused below High.
-    let same = settings.as_ref().is_ok_and(|s| s.check_updates);
-    println!(
-        "set_check_updates({same}): {:?}",
-        client.set_check_updates(same)
-    );
+    match &settings {
+        Ok(s) => println!(
+            "set_check_updates({0}): {1:?}",
+            s.check_updates,
+            client.set_check_updates(s.check_updates)
+        ),
+        // The value is unknown, so a write might change it; show the refusal instead.
+        Err(_) => println!("set_language: {:?}", client.set_language(String::new())),
+    }
     Ok(())
 }

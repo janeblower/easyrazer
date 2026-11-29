@@ -227,6 +227,16 @@ fn server_outside_session_zero_is_rejected() {
 }
 
 #[test]
+fn a_claimed_name_is_held_until_served() {
+    let name = name();
+    let claimed = Server::claim(&name).unwrap();
+    assert!(Server::start(&name, "test", Test::new(Mode::Plain)).is_err());
+    let _server = claimed.serve("test", Test::new(Mode::Plain)).unwrap();
+    let (client, _) = Client::connect(options(&name)).unwrap();
+    assert_eq!(client.ping().unwrap(), "pong");
+}
+
+#[test]
 fn second_server_on_the_same_name_fails() {
     let name = name();
     let _server = start(&name);

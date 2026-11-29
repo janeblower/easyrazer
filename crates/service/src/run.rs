@@ -80,7 +80,7 @@ fn release_on_panic() {
     }));
 }
 
-/// Starts the engine: settings from `data`, keyboards watched from now on.
+/// Readies the engine with its settings in `data`; `Backend::start` then watches keyboards.
 fn start_backend(
     data: Option<PathBuf>,
     console: bool,
@@ -93,9 +93,7 @@ fn start_backend(
     if !console && let Err(e) = crate::sys::enable_privilege("SeShutdownPrivilege") {
         error!("cannot enable the sleep key: {e}");
     }
-    let (backend, events) = Backend::new().map_err(io::Error::other)?;
-    backend.start(false);
-    Ok((backend, events))
+    Backend::new().map_err(io::Error::other)
 }
 
 /// The name is held by someone else: an earlier instance still closing, or a squatter.
@@ -118,20 +116,12 @@ fn serve(
     let data = prepare_data(console);
     info!("EasyRazer service {VERSION} starting");
     release_on_panic();
-    let (backend, events) = start_backend(data, console).inspect_err(|e| {
-        error!("cannot start the engine: {e}");
-    })?;
-    let live = Arc::new(Live::default());
-    let sees = live.clone();
-    let service = Arc::new(Service::new(
-        backend.clone(),
-        Box::new(move |peer| sees.sees_input(peer)),
-        |line| info!("{line}"),
-    ));
     let mut running = Some(running);
-    let server = loop {
-        match Server::start(PIPE_NAME, VERSION, service.clone()) {
-            Ok(server) => break Arc::new(server),
+    // The engine starts only once the name is ours: a squatter holding it gets no keyboard
+    // driven behind its back.
+    let claimed = loop {
+        match Server::claim(PIPE_NAME) {
+            Ok(claimed) => break claimed,
             Err(e) if name_taken(&e) => error!("cannot create {PIPE_NAME}: {e}"),
             Err(e) => {
                 error!("cannot serve {PIPE_NAME}: {e}");
@@ -144,7 +134,6 @@ fn serve(
         match controls.recv_timeout(PIPE_RETRY) {
             Ok(Control::Stop) | Err(RecvTimeoutError::Disconnected) => {
                 stopping();
-                backend.shutdown();
                 return Ok(());
             }
             Ok(_) | Err(RecvTimeoutError::Timeout) => {}
@@ -153,7 +142,23 @@ fn serve(
     if let Some(running) = running.take() {
         running();
     }
-    let pump = Pump::start(events, Arc::downgrade(&server), live.clone());
+    let (backend, events) = start_backend(data, console).inspect_err(|e| {
+        error!("cannot start the engine: {e}");
+    })?;
+    let live = Arc::new(Live::new());
+    let sees = live.clone();
+    let service = Arc::new(Service::new(
+        backend.clone(),
+        Box::new(move |peer| sees.sees_input(peer)),
+        |line| info!("{line}"),
+    ));
+    let server = Arc::new(claimed.serve(VERSION, service).inspect_err(|e| {
+        error!("cannot serve {PIPE_NAME}: {e}");
+    })?);
+    let pump = Pump::start(events, Arc::downgrade(&server), live.clone()).inspect_err(|e| {
+        error!("cannot start the event hub: {e}");
+    })?;
+    backend.start(false);
     info!("serving {PIPE_NAME}");
     for control in controls {
         match control {

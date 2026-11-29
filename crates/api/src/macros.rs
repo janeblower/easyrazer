@@ -84,7 +84,6 @@ macro_rules! api {
                 }
             )*
 
-            fn helper(&self, _peer: &$crate::Peer, _msg: $crate::Helper) {}
 
             /// Connection-level events worth a line in the service log.
             fn log(&self, _line: &str) {}
