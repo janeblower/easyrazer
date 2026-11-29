@@ -43,6 +43,10 @@ fn main() -> eframe::Result {
         Mode::Window { hidden } if launch::high() => {
             // Nothing a Medium process can write may load into the High window.
             let _ = easyrazer_backend::sys::safe_dll_search();
+            // COM would load a class Medium registered in HKCU over the system's.
+            if let Err(e) = easyrazer_backend::sys::refuse_classes(&[easyrazer_backend::sys::TASKBAR_LIST]) {
+                eprintln!("easyrazer: cannot refuse COM classes: {e}");
+            }
             window(hidden)
         }
         Mode::Window { hidden } | Mode::Launcher { hidden } => launcher(hidden),
@@ -86,7 +90,10 @@ fn window(hidden: bool) -> eframe::Result {
             .with_inner_size([1153.0, 923.0])
             .with_min_inner_size([1153.0, 923.0])
             .with_icon(icon.clone())
-            .with_visible(shown),
+            .with_visible(shown)
+            // A drop hands the window objects from another process, through proxies COM
+            // also looks up in HKCU; nothing in the window takes drops anyway.
+            .with_drag_and_drop(false),
         ..Default::default()
     };
     let shutdown = service.clone();
