@@ -19,13 +19,17 @@
 > in its own mode and overwrites the settings. While it runs, EasyRazer writes nothing
 > and shows a warning in the status bar.
 
-1. Download `EasyRazer.exe` from the [latest release](https://github.com/janeblower/easyrazer/releases/latest).
-   It is a single file with no installer.
-2. Run it. On first launch the app offers to start with Windows — accept if you use
-   anything the app holds itself: Rapid Trigger, Snap Tap, the custom lighting layout,
-   and restoring settings after reconnect and sleep.
+1. Download the installer `EasyRazer-setup-x64.exe` (`-arm64` for Windows on ARM) from the
+   [latest release](https://github.com/janeblower/easyrazer/releases/latest) and run it: it asks
+   for administrator rights once, installs the EasyRazer service and the hidshim drivers and
+   starts the service.
+2. Open EasyRazer from the Start menu. The service drives the keyboard from Windows startup even
+   with no window open, so Rapid Trigger, Snap Tap, the custom lighting layout and restoring
+   settings after reconnect and sleep work while it runs. The tray icon starts with Windows
+   (this can be turned off in the settings). If the earlier portable `EasyRazer.exe` was used,
+   the first window offers to bring its settings over.
 
-Settings and backups are kept in `%APPDATA%\EasyRazer`.
+Settings and backups are kept in `%ProgramData%\EasyRazer` and are shared by all users of the PC.
 
 ## Apply vs. Write
 
@@ -44,7 +48,7 @@ After a reconnect EasyRazer, if running, restores applied values itself.
 > The confirmation before writing can be turned off in Settings.
 
 Before the first write in a session, a backup of all keys is saved to
-`%APPDATA%\EasyRazer\backup-*.txt`.
+`%ProgramData%\EasyRazer\backup-*.txt`.
 
 Models not yet tested on hardware (🧪 in [supported keyboards](supported.md)) get only
 "Apply", and only after turning on "Write to keyboards not yet checked on hardware" in
@@ -301,14 +305,12 @@ and V3 Pro Low-profile TKL 8KHz do not support Dynamic Lighting.
 | Setting | Options |
 |---|---|
 | Language | Russian, English |
-| Start with Windows | starts minimized to the tray; also in the tray menu |
-| On window close | ask, minimize to tray, quit the app |
+| Start with Windows | brings up the tray icon when you sign in; also in the tray menu |
 | Check for updates | on by default: at start and once a day the app looks on GitHub for a newer release and shows a notice with a download button. "Check now" next to the version asks at once |
 | Watch for Synapse | when Synapse exits, the app restores its settings |
 | Ask before saving to keyboard memory | on / off |
 
-"Quit" in the tray menu always quits. Launching `easyrazer.exe` again opens the window
-of the running copy.
+The tray icon belongs to a helper, not to the window: closing the window closes only the window, and the service keeps driving the keyboard. "Quit" in the tray menu removes the icon until the window is opened again or Windows is signed in to. Launching the shortcut again opens the window that is already open.
 
 ## Troubleshooting
 
@@ -316,8 +318,8 @@ of the running copy.
 |---|---|
 | The keyboard does not type | Reconnect the cable: it starts in HW mode. |
 | "This Razer keyboard model is not supported" | See [supported keyboards](supported.md). |
-| Settings are broken | Delete `%APPDATA%\EasyRazer\settings.json` to reset the app. |
-| Need old actuation points back | Restoring from a backup is manual for now: the key values are in `%APPDATA%\EasyRazer\backup-*.txt`. |
+| Settings are broken | Delete `%ProgramData%\EasyRazer\settings.json` to reset the app. |
+| Need old actuation points back | Restoring from a backup is manual for now: the key values are in `%ProgramData%\EasyRazer\backup-*.txt`. |
 
 Still stuck? [Open an issue](https://github.com/janeblower/easyrazer/issues) with your
 keyboard model and what you did.

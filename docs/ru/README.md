@@ -27,7 +27,7 @@
 
 ## Зачем
 
-- **Маленький.** Один `.exe` на 9 МБ и один процесс, ~31 МБ памяти в трее. Synapse 4 —
+- **Маленький.** Окно на 9 МБ и лёгкие служба с помощником в трее, ~31 МБ памяти в трее. Synapse 4 —
   ~1.2 ГБ на диске, 13 процессов и ~1.75 ГБ памяти.
 - **Настройки живут в клавиатуре.** Точки нажатия и профили записываются в её память и
   работают без какого-либо запущенного софта.
@@ -93,19 +93,21 @@
 
 ## Установка
 
-1. Скачайте [`EasyRazer.exe`](https://github.com/janeblower/easyrazer/releases/latest/download/EasyRazer.exe)
-   из последнего релиза. Это один файл без установщика, положите его куда угодно.
+1. Скачайте [`EasyRazer-setup-x64.exe`](https://github.com/janeblower/easyrazer/releases/latest/download/EasyRazer-setup-x64.exe)
+   из последнего релиза (`EasyRazer-setup-arm64.exe` для Windows on ARM; его драйверы
+   экспериментальные, на железе ещё не проверены).
 2. Полностью закройте Synapse, включая значок в трее.
-3. Запустите `EasyRazer.exe`.
+3. Запустите установщик и один раз подтвердите запрос администратора Windows. Он положит
+   EasyRazer в `Program Files\EasyRazer`, настроит службу EasyRazer, установит драйверы
+   [hidshim](https://github.com/janeblower/hidshim) (виртуальные клавиатура и геймпад) и
+   запустит службу. Открывайте EasyRazer из меню «Пуск».
 
-Другие сборки в том же релизе:
-
-| Файл | Для чего |
-|---|---|
-| `EasyRazer.exe` | x64, с виртуальным геймпадом |
-| `EasyRazer-x64-no-gamepad.exe` | x64, без геймпада и его драйвера hidshim |
-| `EasyRazer-arm64.exe` | Windows on ARM, без геймпада |
-| `EasyRazer-arm64-gamepad-experimental.exe` | Windows on ARM, с геймпадом; экспериментальная, на железе ещё не проверена |
+Служба ведёт клавиатуру с запуска Windows, без открытого окна; окно и значок в трее — лишь
+её лицо. Чтобы обновиться, запустите новый установщик поверх старой версии; чтобы удалить —
+«Параметры», «Приложения»: он спросит, удалять ли и настройки. Настройки лежат в
+`%ProgramData%\EasyRazer` и общие для всех пользователей ПК. Переход с прежней переносной
+`EasyRazer.exe`: сначала закройте её из трея, затем установите; первое окно предложит
+перенести её настройки.
 
 На Windows on ARM окну нужен OpenGL, он ставится пакетом
 [OpenCL, OpenGL и Vulkan Compatibility Pack](https://apps.microsoft.com/detail/9nqpsl29bfff)
@@ -128,7 +130,7 @@ Trigger, Snap Tap и свою раскладку цветов считает п�
 **Не износится ли клавиатура?**
 Изменения идут в оперативную память клавиатуры; во flash программа пишет только по явной
 команде «Записать» и только изменённые клавиши. Перед первой записью за сессию — бэкап в
-`%APPDATA%\EasyRazer`. Подробнее: [износ flash](how-it-works.md#износ-flash).
+`%ProgramData%\EasyRazer`. Подробнее: [износ flash](how-it-works.md#износ-flash).
 
 **Почему Rapid Trigger не работает в окнах администратора и на экране блокировки?**
 Windows не пропускает туда ввод от обычных программ, поэтому, пока такое окно в фокусе,
@@ -145,12 +147,20 @@ EasyRazer отдаёт ввод прошивке. У линейки V2 Analog а
 Нужны Rust (MSVC) и MSVC Build Tools с Windows SDK.
 
 ```
-cargo run -p easyrazer-ui              # отладочная сборка
-cargo build --release -p easyrazer-ui  # target\release\easyrazer.exe
+cargo build -p easyrazer-service -p easyrazer-tray -p easyrazer-ui   # отладочная сборка
+cargo build --release -p easyrazer-ui -p easyrazer-tray              # target\release\easyrazer.exe, easyrazer-tray.exe
 ```
 
-Без виртуального геймпада и его драйвера hidshim:
-`cargo build --release -p easyrazer-ui --no-default-features --features glow`.
+Релизный `easyrazer-service.exe` собирается с `--features drivers`: он встраивает драйверы
+hidshim, а `HIDSHIM_DRIVER_DIR` должна указывать на распакованный `hidshim-drivers.zip`
+(`hidshim-drivers-arm64.zip` для ARM64) того тега hidshim, что в `crates/backend/Cargo.toml`.
+Установщик собирает из трёх exe [Inno Setup 6](https://jrsoftware.org/isinfo.php):
+`iscc /DArch=x64 /DSrc=<каталог с exe и LICENSES.txt> installer\easyrazer.iss`.
+
+Разработка без установщика: в консоли от администратора
+`cargo run -p easyrazer-service -- --console`, в другой консоли с переменной
+`EASYRAZER_SERVICE=console` — `cargo run -p easyrazer-ui` (только отладочная сборка). Окно
+говорит тогда с этой консольной службой, а не с установленной.
 
 Сторонние лицензии в окне «О программе» показывает только сборка, сделанная с ними:
 установите cargo-about (`cargo install cargo-about --locked --features cli`), выполните

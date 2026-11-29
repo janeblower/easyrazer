@@ -27,7 +27,7 @@
 
 ## Why EasyRazer
 
-- **Tiny.** One 9 MB `.exe` and one process, ~31 MB of RAM in the tray. Synapse 4 is
+- **Tiny.** A 9 MB window plus a light service and tray helper, ~31 MB of RAM in the tray. Synapse 4 is
   ~1.2 GB on disk, 13 processes and ~1.75 GB of RAM.
 - **Settings live in the keyboard.** Actuation points and profiles are written to the
   keyboard's memory and keep working with no software running at all.
@@ -92,19 +92,21 @@ untested models? Reports are very welcome.
 
 ## Installation
 
-1. Download [`EasyRazer.exe`](https://github.com/janeblower/easyrazer/releases/latest/download/EasyRazer.exe)
-   from the latest release. It is a single file with no installer; put it anywhere.
+1. Download [`EasyRazer-setup-x64.exe`](https://github.com/janeblower/easyrazer/releases/latest/download/EasyRazer-setup-x64.exe)
+   from the latest release (`EasyRazer-setup-arm64.exe` for Windows on ARM; its drivers are
+   experimental, not yet tested on hardware).
 2. Quit Synapse completely, including its tray icon.
-3. Run `EasyRazer.exe`.
+3. Run the installer and approve the Windows administrator prompt once. It installs EasyRazer
+   into `Program Files\EasyRazer`, sets up the EasyRazer service, installs the
+   [hidshim](https://github.com/janeblower/hidshim) drivers (virtual keyboard and gamepad) and
+   starts the service. Open EasyRazer from the Start menu.
 
-Other builds in the same release:
-
-| File | For |
-|---|---|
-| `EasyRazer.exe` | x64, with the virtual gamepad |
-| `EasyRazer-x64-no-gamepad.exe` | x64, without the gamepad and its hidshim driver |
-| `EasyRazer-arm64.exe` | Windows on ARM, without the gamepad |
-| `EasyRazer-arm64-gamepad-experimental.exe` | Windows on ARM, with the gamepad; experimental, not yet tested on hardware |
+The service drives the keyboard from Windows startup with no window open; the window and the
+tray icon are only its face. To update, run the new installer over the old version; to
+uninstall, use Settings, Apps: it asks whether to delete your settings too. Settings are kept
+in `%ProgramData%\EasyRazer` and are shared by all users of the PC. Coming from the earlier
+portable `EasyRazer.exe`: quit it from the tray first, then install; the first window offers to
+bring its settings over.
 
 On Windows on ARM the window needs OpenGL, which comes with the
 [OpenCL, OpenGL and Vulkan Compatibility Pack](https://apps.microsoft.com/detail/9nqpsl29bfff)
@@ -127,7 +129,7 @@ Snap Tap and the custom colour layout are computed by the app and need it runnin
 **Will it wear out my keyboard?**
 Changes go to the keyboard's RAM; flash is written only on an explicit "Write", and only
 the keys that changed. Before the first write of a session a backup goes to
-`%APPDATA%\EasyRazer`. See [flash wear](docs/en/how-it-works.md#flash-wear).
+`%ProgramData%\EasyRazer`. See [flash wear](docs/en/how-it-works.md#flash-wear).
 
 **Why doesn't Rapid Trigger work in admin windows or on the lock screen?**
 Windows drops input injected by ordinary apps there, so EasyRazer hands typing back to
@@ -144,12 +146,20 @@ driver mode. The V3 line has no such limit: 0.1–4.0 mm in both modes.
 Requires Rust (MSVC) and MSVC Build Tools with the Windows SDK.
 
 ```
-cargo run -p easyrazer-ui              # debug build
-cargo build --release -p easyrazer-ui  # target\release\easyrazer.exe
+cargo build -p easyrazer-service -p easyrazer-tray -p easyrazer-ui   # debug build
+cargo build --release -p easyrazer-ui -p easyrazer-tray              # target\release\easyrazer.exe, easyrazer-tray.exe
 ```
 
-Without the virtual gamepad and its hidshim driver:
-`cargo build --release -p easyrazer-ui --no-default-features --features glow`.
+The release `easyrazer-service.exe` is built with `--features drivers`, which embeds the hidshim
+drivers and needs `HIDSHIM_DRIVER_DIR` to point at an unpacked `hidshim-drivers.zip`
+(`hidshim-drivers-arm64.zip` on ARM64) of the hidshim tag in `crates/backend/Cargo.toml`. The
+installer is built from the three executables by [Inno Setup 6](https://jrsoftware.org/isinfo.php):
+`iscc /DArch=x64 /DSrc=<directory with the exes and LICENSES.txt> installer\easyrazer.iss`.
+
+Developing without the installer: in a console as administrator run
+`cargo run -p easyrazer-service -- --console`, and in another console, with
+`EASYRAZER_SERVICE=console` set, `cargo run -p easyrazer-ui` (debug builds only). The window
+then talks to that console service instead of the installed one.
 
 The About window lists third-party licenses only in a build made with them: install
 cargo-about (`cargo install cargo-about --locked --features cli`), run
