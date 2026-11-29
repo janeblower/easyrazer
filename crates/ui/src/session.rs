@@ -276,23 +276,24 @@ impl App {
     pub fn export_profile(&mut self, profile: u32) {
         let Some(id) = self.keyboard.clone() else { return };
         let name = self.profiles.as_ref().and_then(|v| v.profiles.iter().find(|p| p.id == profile)).map_or("profile".into(), |p| p.name.clone());
-        let Some(path) = rfd::FileDialog::new().set_file_name(format!("{name}.easyrazer.json")).add_filter("EasyRazer", &["json"]).save_file() else {
-            return;
-        };
-        let write = move |b: &Service| b.export_profile(id.clone(), profile).and_then(|text| std::fs::write(&path, text).map_err(|e| e.to_string()));
+        let file = name.clone();
+        let write = move |b: &Service| b.export_profile(id.clone(), profile).and_then(|text| crate::helper::pick_save(&file, &text));
         self.jobs.run(write, move |app, r| match r {
-            Ok(()) => app.message = app.tf("profiles.exported", &[("name", &name)]),
+            Ok(true) => app.message = app.tf("profiles.exported", &[("name", &name)]),
+            Ok(false) => {}
             Err(e) => app.show_error(e),
         });
     }
 
     pub fn import_profile(&mut self) {
         let Some(id) = self.keyboard.clone() else { return };
-        let Some(path) = rfd::FileDialog::new().add_filter("EasyRazer", &["json"]).pick_file() else { return };
         let worker_id = id.clone();
-        let read = move |b: &Service| read_profile(&path).and_then(|text| b.import_profile(worker_id.clone(), text));
-        self.jobs.run(read, move |app, r: Result<ImportView, String>| match r {
-            Ok(v) if app.ours(Some(&id)) => {
+        let read = move |b: &Service| match crate::helper::pick_open()? {
+            Some(text) => b.import_profile(worker_id.clone(), text).map(Some),
+            None => Ok(None),
+        };
+        self.jobs.run(read, move |app, r: Result<Option<ImportView>, String>| match r {
+            Ok(Some(v)) if app.ours(Some(&id)) => {
                 app.profiles = Some(v.view);
                 let n = v.dropped.to_string();
                 app.message = if v.dropped > 0 {
@@ -457,20 +458,6 @@ impl App {
     }
 }
 
-
-/// A profile file is a few kilobytes; a larger one is not ours and would not fit a request.
-const PROFILE_LIMIT: u64 = 512 * 1024;
-
-fn read_profile(path: &std::path::Path) -> Result<String, String> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut text = String::new();
-    file.take(PROFILE_LIMIT + 1).read_to_string(&mut text).map_err(|e| e.to_string())?;
-    if text.len() as u64 > PROFILE_LIMIT {
-        return Err(format!("{} is not a profile file", path.display()));
-    }
-    Ok(text)
-}
 
 #[cfg(test)]
 mod tests {

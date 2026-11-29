@@ -18,7 +18,7 @@ use razer_core::rapid::Output;
 use serde::Deserialize;
 
 pub use easyrazer_api::Event;
-pub use easyrazer_api::dto::{Actuation, AppSettings, ApplyResult, BindResult, Edits, ImportView, KeyPath, KeyPathWhy, TrayInfo, WriteResult};
+pub use easyrazer_api::dto::{Actuation, AppSettings, ApplyResult, BindResult, Edits, ImportView, KeyPath, KeyPathWhy, LegacySummary, TrayInfo, WriteResult};
 pub use easyrazer_api::layout::{KeyView, dev_commands, layout, lighting_layout};
 
 use crate::boards::{self, Boards, DevicesView, Hooks};
@@ -155,6 +155,18 @@ impl Backend {
         let ready = self.ready.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|_| wait_for_window);
         let me = self.clone();
         std::thread::spawn(move || me.watch(ready));
+    }
+
+    /// Hands the keyboards to their firmware while `parked`, as before anyone logs on at the
+    /// console, and back to driver mode by their settings after. Returns whether that changed.
+    pub fn set_parked(&self, parked: bool) -> bool {
+        if !device::set_parked(parked) {
+            return false;
+        }
+        for (_, d) in self.boards.all() {
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| lock(&d).park_changed()));
+        }
+        true
     }
 
     fn watch_focus(self: &Arc<Self>) {
@@ -531,12 +543,12 @@ impl Backend {
 
     /// Takes over the keyboards and the language of the app before the service, once: they
     /// never replace what was set up in the service since.
-    pub fn migrate_legacy(&self, text: &str) -> Result<settings::Migrated, String> {
+    pub fn migrate_legacy(&self, text: &str, macros: bool) -> Result<settings::Migrated, String> {
         if !self.service_dir.load(Ordering::Relaxed) {
             return Err("these are already the settings in use".into());
         }
         let old = settings::parse_legacy(text).ok_or("not an EasyRazer settings file")?;
-        let admitted = crate::legacy::admit(&old);
+        let admitted = crate::legacy::admit(&old, macros);
         let migrated = {
             let mut s = self.settings();
             if s.legacy_asked {
@@ -556,6 +568,12 @@ impl Backend {
         self.emit(Event::Devices);
         wake::wake();
         Ok(migrated)
+    }
+
+    /// What `migrate_legacy` would bring over from `text`, macros included.
+    pub fn legacy_summary(&self, text: &str) -> Result<LegacySummary, String> {
+        let old = settings::parse_legacy(text).ok_or("not an EasyRazer settings file")?;
+        Ok(crate::legacy::summary(&crate::legacy::admit(&old, true)))
     }
 
     /// Lets a test offer what only the service offers, without the service's directory.

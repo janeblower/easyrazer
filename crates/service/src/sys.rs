@@ -1,6 +1,10 @@
 //! Win32 calls the service makes outside the pipe; the only module of the crate allowed to
 //! use `unsafe`.
 
+mod process;
+
+pub use process::*;
+
 use std::ffi::OsString;
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -428,8 +432,16 @@ pub fn console_session() -> Option<u32> {
     (session != u32::MAX).then_some(session)
 }
 
-/// Whether `session`'s desktop is locked; `None` when Windows does not say.
-pub fn session_locked(session: u32) -> Option<bool> {
+/// What Windows says of a session: whether a user is logged on in it, and whether its desktop
+/// is locked (`None` when it does not say).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionState {
+    pub user: bool,
+    pub locked: Option<bool>,
+}
+
+/// `None` when Windows says nothing of `session`.
+pub fn session_state(session: u32) -> Option<SessionState> {
     use windows_sys::Win32::System::RemoteDesktop::{
         WTS_CURRENT_SERVER_HANDLE, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSFreeMemory,
         WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
@@ -453,15 +465,20 @@ pub fn session_locked(session: u32) -> Option<bool> {
         // SAFETY: the buffer holds a WTSINFOEXW of at least its size, aligned by the allocator.
         let info = unsafe { &*buffer.cast::<WTSINFOEXW>() };
         // SAFETY: level 1 is the only member of the union.
-        (info.Level, unsafe {
-            info.Data.WTSInfoExLevel1.SessionFlags
-        })
+        let level1 = unsafe { &info.Data.WTSInfoExLevel1 };
+        (info.Level, level1.SessionFlags, level1.UserName[0] != 0)
     });
     // SAFETY: the buffer came from WTSQuerySessionInformationW and is freed once.
     unsafe { WTSFreeMemory(buffer.cast()) };
     match info? {
-        (1, flags) if flags as u32 == WTS_SESSIONSTATE_LOCK => Some(true),
-        (1, flags) if flags as u32 == WTS_SESSIONSTATE_UNLOCK => Some(false),
+        (1, flags, user) => Some(SessionState {
+            user,
+            locked: match flags as u32 {
+                WTS_SESSIONSTATE_LOCK => Some(true),
+                WTS_SESSIONSTATE_UNLOCK => Some(false),
+                _ => None,
+            },
+        }),
         _ => None,
     }
 }

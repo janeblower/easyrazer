@@ -353,6 +353,8 @@ impl App {
                 self.tray.retitle(&self.lang);
             }
             Event::Error(message) => self.show_error(message),
+            // The service woke this window for a second start of the launcher.
+            Event::Activate => ACTIVATE_REQUESTED.store(true, Ordering::Relaxed),
             _ => {}
         }
     }
@@ -447,11 +449,11 @@ impl eframe::App for App {
         while let Ok(a) = self.tray.actions.try_recv() {
             self.on_tray(ctx, a);
         }
-        if ACTIVATE_REQUESTED.swap(false, Ordering::Relaxed) {
-            self.show(ctx);
-        }
         while let Ok(n) = self.events.try_recv() {
             self.on_notice(n);
+        }
+        if ACTIVATE_REQUESTED.swap(false, Ordering::Relaxed) {
+            self.show(ctx);
         }
         while let Ok(done) = self.done.try_recv() {
             done(self);

@@ -55,7 +55,7 @@ fn chain(exe: &Path, dir: &Path) -> Vec<PathBuf> {
 /// Files, or one that anyone but SYSTEM, administrators and TrustedInstaller could
 /// replace, down any directory from Program Files: it would run as SYSTEM. Development
 /// uses `--console` instead.
-fn check_location(exe: &Path) -> io::Result<PathBuf> {
+pub fn check_location(exe: &Path) -> io::Result<PathBuf> {
     let exe = std::fs::canonicalize(exe)?;
     let program_files = std::fs::canonicalize(sys::program_files()?)?;
     if !is_inside(&exe, &program_files) {

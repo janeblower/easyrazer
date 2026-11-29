@@ -496,6 +496,13 @@ mod reply_tests {
             tray_autostart: true,
             driver_mode: false,
         });
+        round_trip(WindowOpened { pid: 4242 });
+        round_trip(LegacySummary {
+            keyboards: 1,
+            profiles: 2,
+            macros: 3,
+            bindings: 4,
+        });
         round_trip(Migrated {
             keyboards: 1,
             profiles: 3,

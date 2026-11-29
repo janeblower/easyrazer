@@ -2,7 +2,8 @@
 
 use crate::dto::{
     Actuation, AppSettings, DevKey, DeviceInfo, DevicesView, Edits, HypershiftEdits, ImportView,
-    KeyPath, LightingState, MacroState, Migrated, ProfilesView, Status, TrayInfo, WriteResult,
+    KeyPath, LegacySummary, LightingState, MacroState, Migrated, ProfilesView, Status, TrayInfo, WindowOpened,
+    WriteResult,
 };
 use crate::gamepad::{Config, DriverStatus, Input};
 use crate::settings::{CloseAction, DevPanel, DevTraffic, DevWindow};
@@ -23,6 +24,9 @@ api! {
     /// own switch, known by the SID of its token: harmless, since anyone of that user can end
     /// the tray anyway.
     medium fn set_tray_autostart(on: bool) -> ();
+    /// Opens the window in the asking client's own session, or brings forward the one open
+    /// there; `hidden` starts it in the tray. The service picks the program and its arguments.
+    medium fn open_window(#[serde(default)] hidden: bool) -> WindowOpened;
 
     /// The keyboard `id`, or the idle status of none.
     high fn status(id: Option<String>) -> Status;
@@ -81,7 +85,10 @@ api! {
     high fn legacy_pending() -> bool;
     /// Takes over the settings in `text`, read by the window from the user's own
     /// `%APPDATA%\EasyRazer\settings.json`; refused once anyone answered.
-    high fn migrate_legacy(text: String) -> Migrated;
+    /// Macros, and the keys that play them, come over only with `macros`.
+    high fn migrate_legacy(text: String, #[serde(default)] macros: bool) -> Migrated;
+    /// What `migrate_legacy` would bring over from `text`, macros included.
+    high fn legacy_summary(text: String) -> LegacySummary;
     /// The settings of the app before the service are not wanted, or there are none.
     high fn skip_legacy() -> ();
 
@@ -223,6 +230,7 @@ mod tests {
             },
             tray_info {},
             set_tray_autostart { on: false },
+            open_window { hidden: true },
             status { id: Some(id()) },
             status { id: None },
             devices {},
@@ -290,6 +298,10 @@ mod tests {
             },
             legacy_pending {},
             migrate_legacy {
+                text: "{\"devices\":{}}".into(),
+                macros: true,
+            },
+            legacy_summary {
                 text: "{\"devices\":{}}".into(),
             },
             skip_legacy {},
@@ -404,7 +416,7 @@ mod tests {
             .filter(|(_, level)| *level == Level::Medium)
             .map(|(name, _)| *name)
             .collect();
-        assert_eq!(medium, ["ping", "tray_info", "set_tray_autostart"]);
+        assert_eq!(medium, ["ping", "tray_info", "set_tray_autostart", "open_window"]);
         for req in samples() {
             let listed = Request::METHODS.iter().find(|(n, _)| *n == req.name());
             assert_eq!(listed.map(|(_, level)| *level), Some(req.level()));

@@ -213,7 +213,7 @@ fn set_delegated(app: &mut App, on: bool) {
 }
 
 fn open_settings(app: &mut App) {
-    if let Err(e) = api::open_dynamic_lighting_settings() {
+    if let Err(e) = crate::helper::open(crate::helper::Target::LightingSettings) {
         app.lighting.message = e;
     }
 }

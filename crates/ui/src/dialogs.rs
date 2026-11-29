@@ -1,6 +1,7 @@
 //! Questions the window asks over everything else, one at a time.
 
 use easyrazer_api::Api;
+use easyrazer_api::dto::LegacySummary;
 use easyrazer_backend::settings::CloseAction;
 use egui::RichText;
 
@@ -24,8 +25,9 @@ pub enum Dialog {
     /// Loading another profile or keyboard drops the edits.
     Switch(Box<dyn FnOnce(&mut App) + Send>),
     Autostart,
-    /// The settings of EasyRazer before the service are there to take over.
-    Legacy,
+    /// The settings of EasyRazer before the service are there to take over: `text` as read once,
+    /// so what is brought over is what the summary counted.
+    Legacy { text: String, summary: LegacySummary, macros: bool },
     About(about::About),
     /// HIDMaestro from an earlier version is still installed.
     LegacyDriver,
@@ -178,13 +180,25 @@ fn ask(app: &mut App, ctx: &egui::Context, d: Dialog) -> Option<Dialog> {
                 Answer::Cancel => {}
             }
         }
-        Dialog::Legacy => {
+        Dialog::Legacy { text: old, summary, mut macros } => {
             let path = crate::legacy::file().map(|p| p.display().to_string()).unwrap_or_default();
             let text = app.tf("dialogs.legacy.text", &[("path", &path)]);
+            let n = |v: usize| v.to_string();
+            let (keyboards, profiles, count, bindings) = (n(summary.keyboards), n(summary.profiles), n(summary.macros), n(summary.bindings));
+            let counted = app.tf("dialogs.legacy.summary", &[("keyboards", &keyboards), ("profiles", &profiles), ("macros", &count), ("bindings", &bindings)]);
+            let (warning, with_macros) = (t("dialogs.legacy.warning"), t("dialogs.legacy.macros"));
             let (yes, no) = (t("dialogs.legacy.yes"), t("dialogs.legacy.no"));
-            match widgets::modal(ctx, "legacy-settings", &t("dialogs.legacy.title"), |ui| widgets::para(ui, &text), |ui| yes_no(ui, &yes, &no)) {
-                Answer::Open => return Some(Dialog::Legacy),
-                Answer::Pick(true) => crate::legacy::migrate(app),
+            let body = |ui: &mut egui::Ui| {
+                widgets::para(ui, &text);
+                widgets::para(ui, &counted);
+                ui.label(RichText::new(&warning).color(theme::WARN));
+                if summary.macros > 0 {
+                    ui.checkbox(&mut macros, with_macros.as_str());
+                }
+            };
+            match widgets::modal(ctx, "legacy-settings", &t("dialogs.legacy.title"), body, |ui| yes_no(ui, &yes, &no)) {
+                Answer::Open => return Some(Dialog::Legacy { text: old, summary, macros }),
+                Answer::Pick(true) => crate::legacy::migrate(app, old, macros),
                 Answer::Pick(false) => crate::legacy::skip(app),
                 // Asked again when the window next starts.
                 Answer::Cancel => {}

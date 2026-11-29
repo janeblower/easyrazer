@@ -105,7 +105,7 @@ pub fn banner(app: &mut App, ui: &mut Ui) {
                     app.updates.dismissed = Some(version.clone());
                 }
                 if widgets::primary(ui, &download, true).clicked()
-                    && let Err(e) = api::open_link(Link::LatestRelease)
+                    && let Err(e) = crate::helper::open_link(Link::LatestRelease)
                 {
                     app.show_error(e);
                 }
