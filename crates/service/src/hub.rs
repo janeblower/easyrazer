@@ -48,6 +48,12 @@ impl Live {
     pub fn sees_input(&self, peer: &Peer) -> bool {
         sees_input(peer, crate::sys::console_session(), &lock(&self.locked))
     }
+
+    /// `sees_input` for many clients at one moment.
+    fn view(&self) -> impl Fn(&Peer) -> bool {
+        let (console, locked) = (crate::sys::console_session(), lock(&self.locked).clone());
+        move |peer| sees_input(peer, console, &locked)
+    }
 }
 
 fn sees_input(peer: &Peer, console: Option<u32>, locked: &BTreeSet<u32>) -> bool {
@@ -115,8 +121,8 @@ fn pump(events: &Receiver<Event>, server: &Weak<Server>, live: &Live, stop: &Ato
         let Some(server) = server.upgrade() else {
             return;
         };
-        server
-            .deliver(|peer, subscription| route(&event, peer, subscription, live.sees_input(peer)));
+        let sees = live.view();
+        server.deliver(|peer, subscription| route(&event, peer, subscription, sees(peer)));
     }
 }
 
