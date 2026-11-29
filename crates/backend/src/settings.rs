@@ -1,4 +1,5 @@
-//! EasyRazer's own settings: `%APPDATA%\EasyRazer\settings.json`.
+//! EasyRazer's own settings: the service's `%ProgramData%\EasyRazer\settings.json`, or
+//! `%APPDATA%\EasyRazer\settings.json` of a window that runs the engine itself.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -195,10 +196,10 @@ fn migrate(mut s: Settings, text: &str) -> Option<Settings> {
 }
 
 /// The old file stays next to the new one: a downgrade or a bad migration must not cost the app-only profiles.
-fn backup(p: &Path, s: &Settings, text: &str) {
+fn backup(p: &Path, s: &Settings, text: &str, guard: Guard) {
     let v1 = p.with_file_name("settings.json.v1");
-    if s.devices.is_empty() && !s.legacy.is_empty() && !v1.exists() {
-        let _ = std::fs::write(v1, text);
+    if s.devices.is_empty() && !s.legacy.is_empty() && std::fs::symlink_metadata(&v1).is_err() {
+        let _ = write(&v1, text.as_bytes(), guard);
     }
 }
 
@@ -290,9 +291,28 @@ impl DeviceData {
 static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Keeps the settings in `dir` instead of `%APPDATA%\EasyRazer`, as the service does with its
-/// data directory. Set before the first load; later calls are ignored.
+/// data directory. Set before the first load; later calls are ignored. Files there are kept
+/// as the service's own: links are refused, and new files get [`FILE_SDDL`].
 pub fn use_dir(dir: PathBuf) {
     let _ = DIR.set(dir);
+}
+
+/// Only SYSTEM and administrators, as the service's data directory; protected, so a file
+/// moved in keeps nothing it inherited elsewhere.
+const FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+/// Far above any real settings file; the window sends no more than 1 MiB of old settings.
+const MAX_FILE: u64 = 64 << 20;
+
+/// How a settings file is opened: as the service's, which a planted link must not redirect,
+/// or as a user's own, where links are the user's business.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Guard {
+    Service,
+    User,
+}
+
+fn guard() -> Guard {
+    if DIR.get().is_some() { Guard::Service } else { Guard::User }
 }
 
 pub fn dir() -> Option<PathBuf> {
@@ -329,17 +349,41 @@ fn path() -> Option<PathBuf> {
 
 /// A damaged file is set aside, not overwritten: the next save would destroy the only copy of the app-only profiles.
 pub fn load() -> Settings {
-    path().map_or_else(Settings::default, |p| load_from(&p))
+    path().map_or_else(Settings::default, |p| load_from(&p, guard()))
 }
 
-fn load_from(p: &Path) -> Settings {
-    let Ok(text) = std::fs::read_to_string(p) else { return Settings::default() };
+fn seconds() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn read(p: &Path, guard: Guard) -> std::io::Result<String> {
+    let bytes = match guard {
+        Guard::Service => crate::sys::read_plain(p, MAX_FILE)?,
+        Guard::User => std::fs::read(p)?,
+    };
+    String::from_utf8(bytes).map_err(|_| std::io::ErrorKind::InvalidData.into())
+}
+
+fn load_from(p: &Path, guard: Guard) -> Settings {
+    // Through a linked directory even renaming the file aside would touch someone else's.
+    if guard == Guard::Service && crate::sys::check_plain_dir(p.parent().unwrap_or(p)).is_err() {
+        return Settings::default();
+    }
+    let text = match read(p, guard) {
+        Ok(text) => text,
+        // A link or a second name is moved out of the way unread; renaming moves the entry,
+        // not what it points to.
+        Err(e) if guard == Guard::Service && e.kind() == std::io::ErrorKind::InvalidData => {
+            let _ = std::fs::rename(p, p.with_file_name(format!("settings.json.untrusted-{}", seconds())));
+            return Settings::default();
+        }
+        Err(_) => return Settings::default(),
+    };
     let Some(s) = serde_json::from_str(&text).ok().and_then(|s| migrate(s, &text)) else {
-        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let _ = std::fs::rename(p, p.with_file_name(format!("settings.json.bad-{secs}")));
+        let _ = std::fs::rename(p, p.with_file_name(format!("settings.json.bad-{}", seconds())));
         return Settings::default();
     };
-    backup(p, &s, &text);
+    backup(p, &s, &text, guard);
     s
 }
 
@@ -350,13 +394,22 @@ fn parse(text: &str) -> Settings {
 
 pub fn save(s: &Settings) -> Result<(), String> {
     let p = path().ok_or("APPDATA is not set")?;
-    if let Some(dir) = p.parent() {
+    save_to(&p, s, guard())
+}
+
+fn save_to(p: &Path, s: &Settings, guard: Guard) -> Result<(), String> {
+    // The service's directory is made by the service, never here.
+    if guard == Guard::User
+        && let Some(dir) = p.parent()
+    {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let text = crate::stored::to_text(s)?;
-    let tmp = p.with_file_name("settings.json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
+    write(p, text.as_bytes(), guard).map_err(|e| e.to_string())
+}
+
+fn write(p: &Path, bytes: &[u8], guard: Guard) -> std::io::Result<()> {
+    crate::sys::replace(p, bytes, (guard == Guard::Service).then_some(FILE_SDDL))
 }
 
 #[cfg(test)]
@@ -473,7 +526,7 @@ mod tests {
         let p = dir.join("settings.json");
         let text = r#"{"profiles":[{"id":1,"name":"p1","slot":300}],"confirm_write":false}"#;
         std::fs::write(&p, text).unwrap();
-        assert_eq!(load_from(&p), Settings::default());
+        assert_eq!(load_from(&p, Guard::User), Settings::default());
         assert!(!p.exists(), "the next save must not overwrite the only copy");
         let bad: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().into_string().unwrap()).collect();
         assert!(bad.iter().any(|n| n.starts_with("settings.json.bad-")), "{bad:?}");
@@ -487,16 +540,79 @@ mod tests {
         let p = dir.join("settings.json");
         let v1 = dir.join("settings.json.v1");
         let s = migrate(parse(OLD), OLD).unwrap();
-        backup(&p, &s, OLD);
+        backup(&p, &s, OLD, Guard::User);
         assert_eq!(std::fs::read_to_string(&v1).unwrap(), OLD);
-        backup(&p, &s, "{}");
+        backup(&p, &s, "{}", Guard::User);
         assert_eq!(std::fs::read_to_string(&v1).unwrap(), OLD, "never overwritten");
         let mut claimed = s.clone();
         claimed.claim("PM1", 0x0266);
         std::fs::remove_file(&v1).unwrap();
-        backup(&p, &claimed, OLD);
+        backup(&p, &claimed, OLD, Guard::User);
         assert!(!v1.exists(), "new layout: nothing to back up");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("easyrazer-guard-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn names(&self) -> Vec<String> {
+            std::fs::read_dir(&self.0).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_service_moves_a_hard_linked_file_aside_unread() {
+        let dir = Scratch::new("hardlink");
+        let elsewhere = dir.0.join("elsewhere.json");
+        std::fs::write(&elsewhere, r#"{"confirm_write": false}"#).unwrap();
+        let p = dir.0.join("settings.json");
+        std::fs::hard_link(&elsewhere, &p).unwrap();
+        assert_eq!(load_from(&p, Guard::Service), Settings::default());
+        assert!(!p.exists());
+        assert!(dir.names().iter().any(|n| n.starts_with("settings.json.untrusted-")), "{:?}", dir.names());
+        assert!(std::fs::read(&elsewhere).is_ok(), "the other name is left alone");
+        assert!(!load_from(&elsewhere, Guard::User).confirm_write, "a user's own file may be anything");
+    }
+
+    #[test]
+    fn the_service_neither_reads_nor_writes_through_a_junction() {
+        let dir = Scratch::new("junction");
+        let target = dir.0.join("target");
+        std::fs::create_dir(&target).unwrap();
+        let theirs = r#"{"confirm_write": false}"#;
+        std::fs::write(target.join("settings.json"), theirs).unwrap();
+        let link = dir.0.join("EasyRazer");
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&target).output().unwrap();
+        assert!(made.status.success());
+        let p = link.join("settings.json");
+        assert!(load_from(&p, Guard::Service).confirm_write);
+        assert!(save_to(&p, &Settings::default(), Guard::Service).is_err());
+        assert_eq!(std::fs::read_to_string(target.join("settings.json")).unwrap(), theirs);
+    }
+
+    #[test]
+    fn saving_replaces_the_file_and_leaves_no_temporary_one() {
+        let dir = Scratch::new("save");
+        let p = dir.0.join("settings.json");
+        let mut s = Settings::default();
+        save_to(&p, &s, Guard::User).unwrap();
+        s.confirm_write = false;
+        save_to(&p, &s, Guard::User).unwrap();
+        assert_eq!(load_from(&p, Guard::User), s);
+        assert_eq!(dir.names(), ["settings.json"]);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Safe wrappers over the Win32 calls the app makes; the only module allowed to use `unsafe`.
 
 mod cert;
+mod file;
 mod focus;
 mod handle;
 mod input;
@@ -12,6 +13,7 @@ mod wheel;
 mod window;
 
 pub use cert::*;
+pub use file::*;
 pub use focus::*;
 pub use handle::*;
 pub use input::*;
