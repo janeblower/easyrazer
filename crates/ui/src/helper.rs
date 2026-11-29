@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 pub const PROFILE_LIMIT: u64 = 512 * 1024;
 /// What a save request may carry: the profile and its name.
 const SAVE_LIMIT: u64 = PROFILE_LIMIT + 4096;
+/// How long a file dialog may stay open before the helper is ended.
+const DIALOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 /// An error message from the helper.
 const ERROR_LIMIT: u64 = 4096;
 
@@ -119,9 +121,15 @@ fn read_limited(from: impl Read, limit: u64) -> Result<Vec<u8>, String> {
 /// What the helper answered: its text after `SAVED`, `None` after `CANCELLED`, its error
 /// otherwise.
 fn finish(mut child: sys::Lowered, limit: u64) -> Result<Option<String>, String> {
-    let out = child.stdout.take().map(|o| read_limited(o, limit.max(ERROR_LIMIT))).transpose();
-    let code = child.wait().map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&out?.unwrap_or_default()).into_owned();
+    // Read aside, so a helper that never ends cannot hold the window's job forever.
+    let reader = child.stdout.take().map(|o| std::thread::spawn(move || read_limited(o, limit.max(ERROR_LIMIT))));
+    let code = child.wait(DIALOG_TIMEOUT).map_err(|e| e.to_string())?;
+    let Some(code) = code else {
+        child.terminate();
+        return Err("the file dialog was left open too long".into());
+    };
+    let out = reader.map(|r| r.join().unwrap_or_else(|_| Err("helper output lost".into()))).transpose()?;
+    let text = String::from_utf8_lossy(&out.unwrap_or_default()).into_owned();
     match u8::try_from(code) {
         Ok(SAVED) => Ok(Some(text)),
         Ok(CANCELLED) => Ok(None),

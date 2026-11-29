@@ -10,21 +10,28 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{
-    HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation, WAIT_OBJECT_0,
+    HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::{
-    DuplicateTokenEx, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SecurityImpersonation,
+    DuplicateTokenEx, GetLengthSid, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SecurityImpersonation,
     SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
     TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel, TokenPrimary,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
+};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CreateProcessAsUserW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-    GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+    CREATE_SUSPENDED, GetExitCodeProcess, InitializeProcThreadAttributeList, ResumeThread,
+    TerminateProcess,
     LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
     WaitForSingleObject,
@@ -79,10 +86,12 @@ fn medium_token() -> io::Result<OwnedHandle> {
     let mut sid = null_mut();
     // SAFETY: the string is NUL-terminated; the SID is freed below.
     check(unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut sid) })?;
+    // SAFETY: the SID was just made valid.
+    let sid_length = unsafe { GetLengthSid(sid) };
     let label = TOKEN_MANDATORY_LABEL { Label: SID_AND_ATTRIBUTES { Sid: sid, Attributes: SE_GROUP_INTEGRITY } };
-    // SAFETY: `label` points at a live SID for the call.
+    // SAFETY: `label` points at a live SID for the call; the length counts it.
     let set = check(unsafe {
-        SetTokenInformation(copy.as_raw_handle(), TokenIntegrityLevel, (&raw const label).cast(), size_of::<TOKEN_MANDATORY_LABEL>() as u32)
+        SetTokenInformation(copy.as_raw_handle(), TokenIntegrityLevel, (&raw const label).cast(), size_of::<TOKEN_MANDATORY_LABEL>() as u32 + sid_length)
     });
     // SAFETY: the SID came from ConvertStringSidToSidW and is freed once.
     unsafe { LocalFree(sid) };
@@ -113,17 +122,52 @@ pub struct Lowered {
 }
 
 impl Lowered {
-    /// Waits for the helper to end and returns its exit code.
-    pub fn wait(&self) -> io::Result<u32> {
+    /// Waits up to `timeout` for the helper to end and returns its exit code; `None` if it
+    /// still runs.
+    pub fn wait(&self, timeout: std::time::Duration) -> io::Result<Option<u32>> {
+        let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
         // SAFETY: the handle is open.
-        if unsafe { WaitForSingleObject(self.process.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
-            return Err(io::Error::last_os_error());
+        match unsafe { WaitForSingleObject(self.process.as_raw_handle(), ms) } {
+            WAIT_OBJECT_0 => {}
+            WAIT_TIMEOUT => return Ok(None),
+            _ => return Err(io::Error::last_os_error()),
         }
         let mut code = 0;
         // SAFETY: the handle is open and `code` is a live local.
         check(unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) })?;
-        Ok(code)
+        Ok(Some(code))
     }
+
+    /// Ends the helper, which closes its pipes.
+    pub fn terminate(&self) {
+        // SAFETY: the handle is open.
+        unsafe { TerminateProcess(self.process.as_raw_handle(), 1) };
+    }
+}
+
+/// A job that ends every helper when this process ends, however it ends: the job's only
+/// handle closes with the process.
+fn helpers_job() -> io::Result<HANDLE> {
+    static JOB: std::sync::OnceLock<Result<usize, i32>> = std::sync::OnceLock::new();
+    let job = JOB.get_or_init(|| {
+        // SAFETY: no name and default security; the handle is kept for the process's life.
+        let job = unsafe { CreateJobObjectW(null(), null()) };
+        if job.is_null() {
+            return Err(io::Error::last_os_error().raw_os_error().unwrap_or(0));
+        }
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // What a helper starts, such as the browser for a link, is not the job's to end.
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+        // SAFETY: `limits` is a live JOBOBJECT_EXTENDED_LIMIT_INFORMATION of the size passed.
+        let set = unsafe {
+            SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size_of_val(&limits) as u32)
+        };
+        if set == 0 {
+            return Err(io::Error::last_os_error().raw_os_error().unwrap_or(0));
+        }
+        Ok(job as usize)
+    });
+    job.map(|j| j as HANDLE).map_err(io::Error::from_raw_os_error)
 }
 
 /// Starts `exe` with `command_line` at Medium. It inherits only the pipes asked for, as its
@@ -183,7 +227,7 @@ pub fn spawn_lowered(exe: &Path, command_line: &str, stdin: bool, stdout: bool) 
             null(),
             null(),
             i32::from(!inherited.is_empty()),
-            EXTENDED_STARTUPINFO_PRESENT,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
             null(),
             null(),
             (&raw const startup).cast(),
@@ -196,9 +240,21 @@ pub fn spawn_lowered(exe: &Path, command_line: &str, stdin: bool, stdout: bool) 
     }
     drop(list_memory);
     created?;
-    drop(owned(info.hThread));
+    let (process, thread) = (owned(info.hProcess), owned(info.hThread));
+    // Suspended until it is in the job, so it cannot outlive this process.
+    // SAFETY: both handles are open.
+    let joined = helpers_job().and_then(|job| check(unsafe { AssignProcessToJobObject(job, process.as_raw_handle()) }));
+    if let Err(e) = joined {
+        // SAFETY: the handle is open.
+        unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+        return Err(e);
+    }
+    // SAFETY: the thread handle is open.
+    if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+        return Err(io::Error::last_os_error());
+    }
     Ok(Lowered {
-        process: owned(info.hProcess),
+        process,
         pid: info.dwProcessId,
         stdin: input.map(|(_, ours)| File::from(ours)),
         stdout: output.map(|(_, ours)| File::from(ours)),
@@ -221,7 +277,7 @@ mod tests {
         let mut bytes = Vec::new();
         child.stdout.take().unwrap().read_to_end(&mut bytes).unwrap();
         let out = String::from_utf8_lossy(&bytes);
-        assert_eq!(child.wait().unwrap(), 0);
+        assert_eq!(child.wait(std::time::Duration::from_secs(10)).unwrap(), Some(0));
         assert!(out.contains("S-1-16-8192"), "{out}");
         assert!(out.contains("got hello"), "{out}");
     }
