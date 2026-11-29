@@ -439,6 +439,7 @@
     "forgetConfirm": "Forget {name}? Its profiles and macros are deleted from the app."
   },
   "status": {
+    "depthShared": "Connected: {model}. Another program reads the key depth too, so in UAC prompts and administrator windows the keyboard runs in hardware mode. Close the program that holds the keyboard.",
     "offline": "{name} is not connected — only profiles are available",
     "searching": "Looking for the keyboard…",
     "synapse": "Synapse (RazerAppEngine) is running. Close it, including its tray icon, or it will overwrite the settings.",

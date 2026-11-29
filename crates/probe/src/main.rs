@@ -91,7 +91,7 @@ fn list(api: &HidApi) -> Result<()> {
 }
 
 fn open(api: &HidApi) -> Result<HidTransport> {
-    Ok(hid::open_control(api, &unit(api)?)?)
+    Ok(hid::open_control(api, &unit(api)?, hid::Share::Shared)?)
 }
 
 fn unit(api: &HidApi) -> Result<hid::Unit> {

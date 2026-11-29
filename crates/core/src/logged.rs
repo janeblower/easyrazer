@@ -122,6 +122,10 @@ impl<T> Logged<T> {
         Self { inner, log, pending: RefCell::new(None) }
     }
 
+    pub fn inner(&self) -> &T {
+        &self.inner
+    }
+
     fn finish(&self, rx: Option<&[u8; packet::LEN]>, error: Option<String>) {
         let Some(p) = self.pending.borrow_mut().take() else { return };
         let req = Response::parse(&p.tx);

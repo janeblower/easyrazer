@@ -290,7 +290,7 @@ impl Backend {
     /// The status of a keyboard not attached this session, or of none at all.
     fn idle_status(&self, id: Option<String>, synapse: bool) -> Status {
         let driver_mode = self.settings().device(id.as_deref()).driver_mode;
-        Status { id, device: false, synapse, driver_mode, profile: None, profile_name: None, model: None, verified: true, analog: None, error: None }
+        Status { id, device: false, synapse, driver_mode, profile: None, profile_name: None, model: None, verified: true, analog: None, error: None, depth_shared: false }
     }
 
     pub fn status(&self, id: Option<String>) -> Status {
