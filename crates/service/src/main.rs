@@ -41,7 +41,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// Checks the installed service answers, and at which level it sees this process.
+/// Checks the installed service answers, at which level it sees this process, and that it
+/// reads and writes its settings.
 fn ping() -> std::io::Result<()> {
     use easyrazer_api::{Api, Client, Options, PIPE_NAME, Role, Trust};
     let options = Options {
@@ -54,5 +55,14 @@ fn ping() -> std::io::Result<()> {
     println!("level: {:?}", client.level());
     println!("ping: {:?}", client.ping());
     println!("echo_high: {:?}", client.echo_high("hello".into()));
+    println!("devices: {:?}", client.devices());
+    let settings = client.app_settings();
+    println!("app_settings: {settings:?}");
+    // Writes the settings file without changing it; refused below High.
+    let same = settings.as_ref().is_ok_and(|s| s.check_updates);
+    println!(
+        "set_check_updates({same}): {:?}",
+        client.set_check_updates(same)
+    );
     Ok(())
 }
