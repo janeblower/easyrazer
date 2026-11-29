@@ -28,7 +28,7 @@ use easyrazer_api::Api;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use easyrazer_backend::{autostart, device, i18n};
+use easyrazer_backend::{autostart, i18n};
 
 const ICON: &[u8] = include_bytes!("../assets/icon.png");
 
@@ -49,17 +49,6 @@ fn main() -> eframe::Result {
             std::process::exit(1);
         }
     };
-    // The keyboards are the service's when it runs; this process lets go only of its own.
-    if !service.remote() {
-        let default_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            // Only the main thread takes the process down; elsewhere panics are caught and the engine restarts.
-            if std::thread::current().name() == Some("main") {
-                device::release_keyboard();
-            }
-            default_hook(info);
-        }));
-    }
     let service = Arc::new(service);
     let lang = service.app_settings().ok().and_then(|s| s.language).unwrap_or_else(|| "en".into());
     let shown = !args.iter().any(|a| a == autostart::TRAY_ARG);

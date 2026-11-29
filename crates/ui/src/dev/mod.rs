@@ -68,11 +68,11 @@ pub fn name_of<'a>(registry: &'a Registry, cmd: &str) -> Option<&'a str> {
 }
 
 pub fn mode(app: &App) -> bool {
-    app.settings_view.as_ref().map_or_else(|| app.jobs.service().app_settings().is_ok_and(|s| s.dev_mode), |s| s.dev_mode)
+    app.settings_view.as_ref().is_some_and(|s| s.dev_mode)
 }
 
 fn panel_settings(app: &App) -> Option<DevPanel> {
-    app.settings_view.as_ref().map_or_else(|| app.jobs.service().app_settings().ok().and_then(|s| s.dev_panel), |s| s.dev_panel.clone())
+    app.settings_view.as_ref().and_then(|s| s.dev_panel.clone())
 }
 
 pub fn panel_open(app: &App) -> bool {
@@ -108,7 +108,7 @@ pub fn on_log(app: &mut App, id: String, entry: Entry) {
 pub fn on_settings(app: &mut App) {
     if mode(app) && app.dev.registry.is_empty() {
         app.dev.registry = api::dev_commands();
-        if let Ok(s) = app.jobs.service().app_settings() {
+        if let Some(s) = app.settings_view.clone() {
             app.dev.console.restore(s.dev_recent);
             if let Some(v) = &s.dev_traffic {
                 app.dev.traffic.restore(v);

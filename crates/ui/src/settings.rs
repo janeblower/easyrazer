@@ -20,15 +20,20 @@ use crate::{theme, widgets};
 
 /// The settings as last read; read again after every change and on `SettingsChanged`.
 pub fn reload(app: &mut App) {
-    match app.jobs.service().app_settings() {
-        Ok(s) => {
-            let dev_mode = s.dev_mode;
-            crate::gamepad::set_available(s.gamepad);
-            app.settings_view = Some(s);
-            app.sync_subscription(dev_mode);
+    app.settings_asked = true;
+    app.jobs.run(|b| b.app_settings(), |app, r| {
+        app.settings_asked = false;
+        match r {
+            Ok(s) => {
+                let dev_mode = s.dev_mode;
+                crate::gamepad::set_available(s.gamepad);
+                app.settings_view = Some(s);
+                app.sync_subscription(dev_mode);
+                crate::dev::on_settings(app);
+            }
+            Err(e) => app.settings_message = e,
         }
-        Err(e) => app.settings_message = e,
-    }
+    });
 }
 
 /// Runs a setting change and reads the settings back, whatever came of it.
@@ -77,7 +82,7 @@ fn switch(ui: &mut Ui, on: bool, enabled: bool) -> Option<bool> {
 }
 
 pub fn ui(app: &mut App, ui: &mut Ui) {
-    if app.settings_view.is_none() {
+    if app.settings_view.is_none() && !app.settings_asked {
         reload(app);
     }
     let Some(s) = app.settings_view.clone() else { return };

@@ -44,7 +44,7 @@ pub fn outcome(latest: Result<String, String>, current: &str) -> Outcome {
 }
 
 fn auto(app: &App) -> bool {
-    app.settings_view.as_ref().map_or_else(|| app.jobs.service().app_settings().is_ok_and(|s| s.check_updates), |s| s.check_updates)
+    app.settings_view.as_ref().is_some_and(|s| s.check_updates)
 }
 
 /// Runs from the window's logic, in the tray too.

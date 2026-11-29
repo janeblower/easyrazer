@@ -80,11 +80,25 @@ pub fn connect() -> Result<(Service, Events), String> {
         return Ok((Service::Remote(client), Events::Remote(notices)));
     }
     let (backend, events) = Backend::new()?;
+    release_on_panic();
+    // No wait for the window: what the first connect reports stays queued until it reads.
     backend.start(false);
     // The window is the whole app here, so it sees everything, as before the service.
     let serve = serve::Service::new(backend.clone(), Box::new(|_| true), |_| {});
     let peer = Peer { pid: std::process::id(), level: Level::High, sid: String::new(), session: 0, role: Role::Window };
     Ok((Service::Local { serve, peer, backend }, Events::Local(events)))
+}
+
+/// The keyboards are this process's to drive: a panic of the main thread hands them back to
+/// their firmware before the process goes; elsewhere panics are caught and the engine restarts.
+fn release_on_panic() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name() == Some("main") {
+            easyrazer_backend::device::release_keyboard();
+        }
+        default_hook(info);
+    }));
 }
 
 fn trust() -> Option<Trust> {

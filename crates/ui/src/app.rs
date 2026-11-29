@@ -64,6 +64,10 @@ pub struct App {
     /// The streams asked from the service: key depth while the window is seen, and the HID log
     /// in developer mode.
     subscribed: Option<(bool, bool)>,
+    /// Set while the result of a call from an earlier connection is handled.
+    pub stale_job: bool,
+    /// Settings asked for and not answered yet, so they are asked once.
+    pub settings_asked: bool,
     pub lang: String,
     pub tab: Tab,
     pub section: Section,
@@ -118,6 +122,8 @@ impl App {
         let mut app = Self {
             lang,
             subscribed: None,
+            stale_job: false,
+            settings_asked: false,
             jobs,
             done,
             events,
@@ -222,8 +228,12 @@ impl App {
     fn on_notice(&mut self, n: Notice) {
         match n {
             Notice::Event(e) => self.on_event(e),
-            Notice::Disconnected => self.show_error(self.t("service.lost")),
+            Notice::Disconnected => {
+                self.jobs.next_generation();
+                self.show_error(self.t("service.lost"));
+            }
             Notice::Reconnected { .. } => {
+                self.jobs.next_generation();
                 self.app_error = None;
                 self.start();
             }
@@ -246,6 +256,10 @@ impl App {
 
     /// Errors not tied to a tab; shown over whatever tab is open.
     pub fn show_error(&mut self, e: impl Into<String>) {
+        // A call made before the service came back failed for a reason that is gone.
+        if self.stale_job {
+            return;
+        }
         self.app_error = Some((e.into(), Instant::now()));
     }
 
@@ -403,7 +417,7 @@ impl App {
         if self.quitting || !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
-        let action = self.jobs.service().app_settings().map(|s| s.close_action).unwrap_or_default();
+        let action = self.settings_view.as_ref().map(|s| s.close_action).unwrap_or_default();
         match action {
             CloseAction::Exit => self.quitting = true,
             CloseAction::Ask => {
