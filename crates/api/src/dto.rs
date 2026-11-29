@@ -208,6 +208,23 @@ pub struct AppSettings {
     pub gamepad: bool,
 }
 
+/// What the tray menu needs from the service.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TrayInfo {
+    pub lang: String,
+    /// The service brings the tray up when this user logs on.
+    pub tray_autostart: bool,
+    /// Some keyboard is in driver mode.
+    pub driver_mode: bool,
+}
+
+/// The settings taken over from the app before the service.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Migrated {
+    pub keyboards: usize,
+    pub profiles: usize,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ImportView {
     pub view: ProfilesView,

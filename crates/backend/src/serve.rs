@@ -4,7 +4,7 @@
 use crate::{Backend, api};
 use easyrazer_api::dto::{
     Actuation, AppSettings, DevKey, DeviceInfo, DevicesView, Edits, HypershiftEdits, ImportView,
-    KeyPath, LightingState, MacroState, ProfilesView, Status, WriteResult,
+    KeyPath, LightingState, MacroState, Migrated, ProfilesView, Status, TrayInfo, WriteResult,
 };
 use easyrazer_api::gamepad::{Config, DriverStatus, Input};
 use easyrazer_api::settings::{CloseAction, DevPanel, DevTraffic, DevWindow};
@@ -36,6 +36,22 @@ const MAX_MACROS: usize = 1000;
 const MAX_STEPS: usize = 10_000;
 /// A profile file is a few kilobytes.
 const MAX_PROFILE: usize = 512 * 1024;
+/// Old settings come in one request, which the pipe bounds at 1 MiB anyway.
+const MAX_LEGACY: usize = 1 << 20;
+/// `S-1-` and up to 15 numbers of at most 10 digits.
+const MAX_SID: usize = 184;
+
+/// The asking user's SID, as the server read it from the client's token. A window running
+/// the engine itself has none: its user's settings live with its own autostart.
+fn user(peer: &Peer) -> R<&str> {
+    let sid = peer.sid.as_str();
+    let well_formed = sid.len() <= MAX_SID
+        && sid.strip_prefix("S-1-").is_some_and(|rest| rest.split('-').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())));
+    if !well_formed {
+        return Err("no user to keep this for".into());
+    }
+    Ok(sid)
+}
 
 fn within(text: &str, max: usize, what: &str) -> R<()> {
     if text.chars().count() > max {
@@ -64,6 +80,14 @@ impl Handler for Service {
 
     fn echo_high(&self, _: &Peer, text: String) -> R<String> {
         Ok(text)
+    }
+
+    fn tray_info(&self, peer: &Peer) -> R<TrayInfo> {
+        Ok(self.backend.tray_info(user(peer)?))
+    }
+
+    fn set_tray_autostart(&self, peer: &Peer, on: bool) -> R<()> {
+        self.backend.set_tray_autostart(user(peer)?, on)
     }
 
     fn status(&self, _: &Peer, id: Option<String>) -> R<Status> {
@@ -206,6 +230,21 @@ impl Handler for Service {
 
     fn set_language(&self, _: &Peer, language: String) -> R<()> {
         self.backend.set_language(language)
+    }
+
+    fn legacy_pending(&self, _: &Peer) -> R<bool> {
+        Ok(self.backend.legacy_pending())
+    }
+
+    fn migrate_legacy(&self, _: &Peer, text: String) -> R<Migrated> {
+        if text.len() > MAX_LEGACY {
+            return Err("the settings file is too large".into());
+        }
+        self.backend.migrate_legacy(&text)
+    }
+
+    fn skip_legacy(&self, _: &Peer) -> R<()> {
+        self.backend.skip_legacy()
     }
 
     fn profiles(&self, _: &Peer, id: String) -> R<ProfilesView> {
@@ -393,6 +432,48 @@ mod tests {
         let shown = service(true);
         log_a_command(&shown);
         assert!(shown.dev_diagnostics(&peer(), ID.into(), true).unwrap().contains("02:12"));
+    }
+
+    #[test]
+    fn only_a_well_formed_sid_has_settings_of_its_own() {
+        let s = service(true);
+        let as_user = |sid: &str| Peer { sid: sid.into(), ..peer() };
+        for bad in ["", "S-1-", "S-1-5--1", "S-1-5-x", "s-1-5-21", "../S-1-5", &format!("S-1-{}", "1-".repeat(100))] {
+            assert!(s.set_tray_autostart(&as_user(bad), false).is_err(), "{bad:?}");
+            assert!(s.tray_info(&as_user(bad)).is_err(), "{bad:?}");
+        }
+        s.set_tray_autostart(&as_user("S-1-5-21-7-1001"), false).unwrap();
+        assert!(!s.tray_info(&as_user("S-1-5-21-7-1001")).unwrap().tray_autostart);
+        assert!(s.tray_info(&as_user("S-1-5-21-7-1002")).unwrap().tray_autostart, "another user's switch is untouched");
+    }
+
+    #[test]
+    fn old_settings_are_taken_over_once_and_only_by_the_service() {
+        let s = service(true);
+        let old = r#"{"devices": {"1532:0266:TEST": {"pid": 614, "profiles": [{"id": 5, "name": "old"}]}}, "language": "ru"}"#;
+        assert!(!s.legacy_pending(&peer()).unwrap(), "a window running the engine already has them");
+        assert!(s.migrate_legacy(&peer(), old.into()).is_err());
+        crate::settings::pretend_service_dir(true);
+        assert!(s.legacy_pending(&peer()).unwrap());
+        assert!(s.migrate_legacy(&peer(), "[1]".into()).is_err());
+        assert!(s.migrate_legacy(&peer(), "x".repeat(MAX_LEGACY + 1)).unwrap_err().contains("too large"));
+        let migrated = s.migrate_legacy(&peer(), old.into()).unwrap();
+        assert_eq!((migrated.keyboards, migrated.profiles), (1, 1));
+        assert!(!s.legacy_pending(&peer()).unwrap());
+        assert_eq!(s.backend.settings().devices[ID].profiles[0].name, "old");
+        assert_eq!(s.backend.lang(), "ru");
+        assert!(s.migrate_legacy(&peer(), old.into()).is_err(), "never twice");
+        crate::settings::pretend_service_dir(false);
+    }
+
+    #[test]
+    fn declining_old_settings_closes_the_question_for_everyone() {
+        let s = service(true);
+        crate::settings::pretend_service_dir(true);
+        s.skip_legacy(&peer()).unwrap();
+        assert!(!s.legacy_pending(&peer()).unwrap());
+        assert!(s.migrate_legacy(&peer(), "{}".into()).is_err());
+        crate::settings::pretend_service_dir(false);
     }
 
     #[test]

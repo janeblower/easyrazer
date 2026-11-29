@@ -9,6 +9,7 @@ use razer_core::lighting::Rgb;
 use razer_core::profiles::Snapshot;
 use serde::{Deserialize, Serialize};
 
+pub use easyrazer_api::dto::Migrated;
 pub use easyrazer_api::settings::{CloseAction, DEV_LOG_SIZE, DEV_LOG_SIZES, DEV_RECENT_MAX, DevPanel, DevTraffic, DevWindow, Dock, Macro, Rapid, SnapTap};
 
 /// An unknown value must not reset the whole file.
@@ -107,6 +108,25 @@ pub struct Settings {
     pub dev_traffic: Option<DevTraffic>,
     /// The keyboard picked last; the window starts on it.
     pub last_device: Option<String>,
+    /// What is each user's own, by the SID of the user's token.
+    #[serde(deserialize_with = "lenient")]
+    pub users: BTreeMap<String, User>,
+    /// Someone answered whether to take over the settings of the app before the service.
+    pub legacy_asked: bool,
+}
+
+/// The settings of one user; the rest is shared by everyone on the machine.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct User {
+    /// The service brings up the tray when the user logs on.
+    pub tray_autostart: bool,
+}
+
+impl Default for User {
+    fn default() -> Self {
+        Self { tray_autostart: true }
+    }
 }
 
 impl Default for Settings {
@@ -130,6 +150,8 @@ impl Default for Settings {
             dev_recent: Vec::new(),
             dev_traffic: None,
             last_device: None,
+            users: BTreeMap::new(),
+            legacy_asked: false,
         }
     }
 }
@@ -237,6 +259,34 @@ impl Settings {
     pub fn put(&mut self, id: &str, d: &DeviceData) {
         self.devices.insert(id.to_string(), d.clone());
     }
+
+    /// The user's own settings; the defaults for one not seen before.
+    pub fn user(&self, sid: &str) -> User {
+        self.users.get(sid).cloned().unwrap_or_default()
+    }
+
+    /// Replaces everything shared with `old`, the settings of the app before the service; the
+    /// users' own settings stay. Keyboards connected meanwhile claim their data again.
+    pub fn take_over(&mut self, old: Settings) -> Migrated {
+        let migrated = Migrated {
+            keyboards: old.devices.len() + old.legacy.len(),
+            profiles: old.devices.values().chain(old.legacy.values()).map(|d| d.profiles.len()).sum(),
+        };
+        let users = std::mem::take(&mut self.users);
+        *self = Settings { users, legacy_asked: true, ..old };
+        migrated
+    }
+}
+
+/// The settings of the app before the service in `text`; `None` when they are not readable
+/// as such.
+pub fn parse_legacy(text: &str) -> Option<Settings> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    let s = serde_json::from_value(value).ok()?;
+    migrate(s, text)
 }
 
 impl DeviceData {
@@ -295,6 +345,26 @@ static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// as the service's own: links are refused, and new files get [`FILE_SDDL`].
 pub fn use_dir(dir: PathBuf) {
     let _ = DIR.set(dir);
+}
+
+/// Whether the settings are the service's, in its data directory.
+pub fn in_service_dir() -> bool {
+    #[cfg(test)]
+    return SERVICE_DIR.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    DIR.get().is_some()
+}
+
+#[cfg(test)]
+thread_local! {
+    static SERVICE_DIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes this test thread's settings count as the service's, for what the service alone
+/// offers; files are still opened as a user's.
+#[cfg(test)]
+pub(crate) fn pretend_service_dir(on: bool) {
+    SERVICE_DIR.with(|c| c.set(on));
 }
 
 /// Only SYSTEM and administrators, as the service's data directory; protected, so a file
@@ -552,6 +622,55 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn old_settings_of_every_format_are_taken_over() {
+        let v1 = parse_legacy(OLD).unwrap();
+        assert_eq!((v1.legacy[&0x0266].profiles[0].id, v1.legacy[&678].profiles[0].id), (1, 7));
+        let before_models = r#"{"profiles": [{"id": 3, "name": "a", "slot": 2, "data": {"normal": {}, "hypershift": {}, "look": null}}], "language": "ru"}"#;
+        let early = parse_legacy(before_models).unwrap();
+        assert_eq!((early.legacy[&LEGACY_MODEL].profiles[0].id, early.language.as_deref()), (3, Some("ru")));
+        let mut current = Settings::default();
+        current.devices.insert("PM1".into(), DeviceData { pid: 0x0266, profiles: vec![profile(4, Some(1))], ..Default::default() });
+        current.close_action = CloseAction::Tray;
+        let text = serde_json::to_string(&current).unwrap();
+        assert_eq!(parse_legacy(&text).unwrap().devices["PM1"].profiles[0].id, 4);
+        let text = r#"{"close_action": "minimize", "watch_synapse": false}"#;
+        assert!(!parse_legacy(text).unwrap().watch_synapse, "an unknown value keeps the rest");
+    }
+
+    #[test]
+    fn what_is_not_old_settings_is_refused() {
+        for text in ["", "{", "[]", "5", "\"settings\"", r#"{"profiles":[{"id":1,"slot":300}]}"#] {
+            assert!(parse_legacy(text).is_none(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn taking_over_keeps_the_users_own_settings_and_closes_the_question() {
+        let mut s = Settings::default();
+        s.claim("PM1", 0x0266);
+        s.users.insert("S-1-5-21-9".into(), User { tray_autostart: false });
+        let migrated = s.take_over(parse_legacy(OLD).unwrap());
+        assert_eq!(migrated, Migrated { keyboards: 2, profiles: 2 });
+        assert!(s.legacy_asked);
+        assert!(s.devices.is_empty(), "a keyboard connected meanwhile claims its data again");
+        assert!(!s.user("S-1-5-21-9").tray_autostart);
+        assert!(s.claim("PM1", 0x0266));
+        assert_eq!(s.devices["PM1"].profiles[0].id, 1);
+    }
+
+    #[test]
+    fn users_have_their_own_tray_switch_on_by_default() {
+        let mut s = Settings::default();
+        assert!(s.user("S-1-5-21-1").tray_autostart);
+        s.users.insert("S-1-5-21-2".into(), User { tray_autostart: false });
+        let back = parse(&serde_json::to_string(&s).unwrap());
+        assert!(!back.user("S-1-5-21-2").tray_autostart);
+        assert!(back.user("S-1-5-21-1").tray_autostart);
+        assert!(parse(r#"{"users": 5, "confirm_write": false}"#).users.is_empty(), "unreadable users keep the rest");
+        assert!(parse(r#"{"users": {"S-1-5-21-3": {}}}"#).user("S-1-5-21-3").tray_autostart);
+    }
+
     struct Scratch(PathBuf);
 
     impl Scratch {
@@ -712,6 +831,8 @@ mod tests {
             dev_recent: vec!["get_mode".into()],
             dev_traffic: Some(DevTraffic { columns: vec!["time".into(), "name".into()], show: "e".into(), background: true }),
             last_device: Some("PM1".into()),
+            users: [("S-1-5-21-1-2-3-1001".into(), User { tray_autostart: false })].into(),
+            legacy_asked: true,
         };
         assert_eq!(parse(&serde_json::to_string(&s).unwrap()), s);
     }

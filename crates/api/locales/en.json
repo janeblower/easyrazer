@@ -317,6 +317,13 @@
     "hex": "Color code"
   },
   "dialogs": {
+    "legacy": {
+      "title": "Bring over your settings?",
+      "text": "EasyRazer now keeps its settings in its service, shared by every user of this PC. Your profiles, macros and settings from before are in {path}. Bring them over? This is asked once, and the answer applies to everyone.",
+      "yes": "Bring over",
+      "no": "Start fresh",
+      "done": "Brought over keyboards: {keyboards}, profiles: {profiles}."
+    },
     "autostart": {
       "title": "Start EasyRazer with Windows?",
       "text": "It will stay in the tray and bring the lighting back by itself.",

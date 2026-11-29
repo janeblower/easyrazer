@@ -24,6 +24,8 @@ pub enum Dialog {
     /// Loading another profile or keyboard drops the edits.
     Switch(Box<dyn FnOnce(&mut App) + Send>),
     Autostart,
+    /// The settings of EasyRazer before the service are there to take over.
+    Legacy,
     About(about::About),
     /// HIDMaestro from an earlier version is still installed.
     LegacyDriver,
@@ -173,6 +175,18 @@ fn ask(app: &mut App, ctx: &egui::Context, d: Dialog) -> Option<Dialog> {
                         app.show_error(e);
                     }
                 }
+                Answer::Cancel => {}
+            }
+        }
+        Dialog::Legacy => {
+            let path = crate::legacy::file().map(|p| p.display().to_string()).unwrap_or_default();
+            let text = app.tf("dialogs.legacy.text", &[("path", &path)]);
+            let (yes, no) = (t("dialogs.legacy.yes"), t("dialogs.legacy.no"));
+            match widgets::modal(ctx, "legacy-settings", &t("dialogs.legacy.title"), |ui| widgets::para(ui, &text), |ui| yes_no(ui, &yes, &no)) {
+                Answer::Open => return Some(Dialog::Legacy),
+                Answer::Pick(true) => crate::legacy::migrate(app),
+                Answer::Pick(false) => crate::legacy::skip(app),
+                // Asked again when the window next starts.
                 Answer::Cancel => {}
             }
         }

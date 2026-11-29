@@ -491,6 +491,15 @@ mod reply_tests {
             gamepad: true,
             ..AppSettings::default()
         });
+        round_trip(TrayInfo {
+            lang: "ru".into(),
+            tray_autostart: true,
+            driver_mode: false,
+        });
+        round_trip(Migrated {
+            keyboards: 1,
+            profiles: 3,
+        });
         round_trip(ImportView {
             view: ProfilesView::default(),
             name: "n".into(),

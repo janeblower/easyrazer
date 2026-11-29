@@ -211,7 +211,8 @@ impl Api for Client {
 }
 
 /// How long to wait for `req`: seconds for most, minutes for a full read of a keyboard,
-/// writes to its flash and driver changes.
+/// writes to its flash, driver changes and taking over old settings, which reads the keyboards
+/// again.
 fn timeout(req: &Request) -> Duration {
     use Request::*;
     match req {
@@ -225,7 +226,8 @@ fn timeout(req: &Request) -> Duration {
         | set_startup { .. }
         | set_driver_mode { .. }
         | install_drivers { .. }
-        | uninstall_drivers { .. } => LONG_CALL_TIMEOUT,
+        | uninstall_drivers { .. }
+        | migrate_legacy { .. } => LONG_CALL_TIMEOUT,
         _ => CALL_TIMEOUT,
     }
 }

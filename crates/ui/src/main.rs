@@ -12,6 +12,7 @@ mod instance;
 mod jobs;
 mod keypath;
 mod keys;
+mod legacy;
 mod lighting;
 mod service;
 mod session;

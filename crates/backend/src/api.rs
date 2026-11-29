@@ -17,7 +17,7 @@ use razer_core::rapid::Output;
 use serde::Deserialize;
 
 pub use easyrazer_api::Event;
-pub use easyrazer_api::dto::{Actuation, AppSettings, ApplyResult, BindResult, Edits, ImportView, KeyPath, KeyPathWhy, WriteResult};
+pub use easyrazer_api::dto::{Actuation, AppSettings, ApplyResult, BindResult, Edits, ImportView, KeyPath, KeyPathWhy, TrayInfo, WriteResult};
 pub use easyrazer_api::layout::{KeyView, dev_commands, layout, lighting_layout};
 
 use crate::boards::{self, Boards, DevicesView, Hooks};
@@ -471,6 +471,59 @@ impl Backend {
         self.update_settings(|s| s.language = Some(language))?;
         self.emit(Event::LanguageChanged);
         Ok(())
+    }
+
+    /// What the tray of the user `sid` shows.
+    pub fn tray_info(&self, sid: &str) -> TrayInfo {
+        let s = self.settings();
+        TrayInfo {
+            lang: s.language.clone().unwrap_or_else(|| "en".into()),
+            tray_autostart: s.user(sid).tray_autostart,
+            driver_mode: s.devices.values().any(|d| d.driver_mode),
+        }
+    }
+
+    pub fn set_tray_autostart(&self, sid: &str, on: bool) -> Result<(), String> {
+        self.update_settings(|s| s.users.entry(sid.to_string()).or_default().tray_autostart = on)
+    }
+
+    /// Nobody has answered whether to take over the settings of the app before the service;
+    /// a window running the engine itself already has them.
+    pub fn legacy_pending(&self) -> bool {
+        settings::in_service_dir() && !self.settings().legacy_asked
+    }
+
+    pub fn skip_legacy(&self) -> Result<(), String> {
+        self.update_settings(|s| s.legacy_asked = true)
+    }
+
+    /// Takes over the settings of the app before the service, once: the first answer decides,
+    /// so they never replace what was set up in the service since.
+    pub fn migrate_legacy(&self, text: &str) -> Result<settings::Migrated, String> {
+        if !settings::in_service_dir() {
+            return Err("these are already the settings in use".into());
+        }
+        let old = settings::parse_legacy(text).ok_or("not an EasyRazer settings file")?;
+        let migrated = {
+            let mut s = self.settings();
+            if s.legacy_asked {
+                return Err("settings were already taken over or declined".into());
+            }
+            let mut next = s.clone();
+            let migrated = next.take_over(old);
+            settings::save(&next)?;
+            *s = next;
+            migrated
+        };
+        wheel::set_enabled(self.settings().wheel_volume);
+        for (_, d) in self.boards.all() {
+            lock(&d).take_over();
+        }
+        self.emit(Event::LanguageChanged);
+        self.emit(Event::SettingsChanged);
+        self.emit(Event::Devices);
+        wake::wake();
+        Ok(migrated)
     }
 
     /// Restores the saved lighting on every keyboard once nobody sees the preview.
