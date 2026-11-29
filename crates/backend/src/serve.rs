@@ -4,7 +4,7 @@
 use crate::{Backend, api};
 use easyrazer_api::dto::{
     Actuation, AppSettings, DevKey, DeviceInfo, DevicesView, Edits, HypershiftEdits, ImportView,
-    KeyPath, LightingState, MacroState, Migrated, ProfilesView, Status, TrayInfo, WriteResult,
+    KeyPath, LightingState, MacroState, Migrated, ProfilesView, Status, TrayInfo, WindowOpened, WriteResult,
 };
 use easyrazer_api::gamepad::{Config, DriverStatus, Input};
 use easyrazer_api::settings::{CloseAction, DevPanel, DevTraffic, DevWindow};
@@ -17,11 +17,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 type SeesInput = Box<dyn Fn(&Peer) -> bool + Send + Sync>;
+type OpenWindow = Box<dyn Fn(&Peer, bool) -> Result<WindowOpened, String> + Send + Sync>;
 
 pub struct Service {
     backend: Arc<Backend>,
     sees_input: SeesInput,
     log: fn(&str),
+    windows: Option<OpenWindow>,
 }
 
 type R<T> = Result<T, String>;
@@ -64,7 +66,13 @@ impl Service {
     /// `sees_input` tells whether a client may see what is typed now; `log` takes the
     /// server's lines about its connections.
     pub fn new(backend: Arc<Backend>, sees_input: SeesInput, log: fn(&str)) -> Self {
-        Self { backend, sees_input, log }
+        Self { backend, sees_input, log, windows: None }
+    }
+
+    /// Lets clients ask for a window; only the service, which can start one in their session,
+    /// gives this.
+    pub fn with_windows(self, open: OpenWindow) -> Self {
+        Self { windows: Some(open), ..self }
     }
 
     /// Key input goes only where it is seen.
@@ -88,6 +96,13 @@ impl Handler for Service {
 
     fn set_tray_autostart(&self, peer: &Peer, on: bool) -> R<()> {
         self.backend.set_tray_autostart(user(peer)?, on)
+    }
+
+    fn open_window(&self, peer: &Peer, hidden: bool) -> R<WindowOpened> {
+        match &self.windows {
+            Some(open) => open(peer, hidden),
+            None => Err("no service to open a window".into()),
+        }
     }
 
     fn status(&self, _: &Peer, id: Option<String>) -> R<Status> {

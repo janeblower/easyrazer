@@ -218,6 +218,13 @@ pub struct TrayInfo {
     pub driver_mode: bool,
 }
 
+/// The window the service opened, or found open, in the asking client's session.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WindowOpened {
+    /// For `AllowSetForegroundWindow`.
+    pub pid: u32,
+}
+
 /// The settings taken over from the app before the service.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Migrated {
