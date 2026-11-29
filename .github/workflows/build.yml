@@ -21,7 +21,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked
       - run: cargo clippy --workspace --all-targets --locked --no-default-features --features easyrazer-ui/glow
       - run: cargo test --workspace --locked
-      - run: cargo test --locked -p easyrazer-backend -p easyrazer-ui --no-default-features --features easyrazer-ui/glow
+      - run: cargo test --locked -p easyrazer-backend -p easyrazer-sys -p easyrazer-ui --no-default-features --features easyrazer-ui/glow
       # The service builds in the hidshim drivers of its hidshim tag.
       - name: hidshim drivers
         shell: bash

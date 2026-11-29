@@ -1,5 +1,5 @@
 //! Safe wrappers over the Win32 calls the app makes, and the small system-facing helpers
-//! built on them. The only crate of the app allowed to use `unsafe`.
+//! built on them.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
