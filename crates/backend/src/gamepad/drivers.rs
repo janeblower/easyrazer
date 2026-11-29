@@ -89,9 +89,9 @@ fn legacy_packages(directory: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+/// From Windows itself, not `%SystemRoot%`, which whoever starts the process sets.
 fn inf_directory() -> Result<PathBuf, String> {
-    let root = std::env::var_os("SystemRoot").ok_or("SystemRoot is missing")?;
-    Ok(PathBuf::from(root).join("INF"))
+    Ok(crate::sys::windows_dir().map_err(|e| e.to_string())?.join("INF"))
 }
 
 
@@ -153,6 +153,7 @@ pub fn uninstall(release: impl FnOnce()) -> Result<(), String> {
 /// Brings back the pads Windows dropped on restart and the keyboard's devnodes if they are
 /// gone; does nothing where the drivers are not installed and never changes packages.
 pub fn restore() -> Result<(), String> {
+    let _change = Change::start()?;
     here()?;
     sdk::restore().map_err(|e| format!("hidshim: {e}"))
 }
@@ -204,8 +205,17 @@ mod tests {
         let change = Change::start().unwrap();
         assert!(install(false, || panic!("released during another change")).is_err());
         assert!(uninstall(|| panic!("released during another change")).is_err());
+        assert!(restore().is_err(), "restoring waits for no change either");
         drop(change);
         assert!(Change::start().is_ok());
+    }
+
+    #[test]
+    fn the_drivers_ci_builds_in_are_pinned_by_a_checksum_beside_the_tag() {
+        let manifest = include_str!("../../Cargo.toml");
+        let sum = manifest.lines().find_map(|l| l.strip_prefix("drivers-sha256 = \"")?.strip_suffix('"')).unwrap();
+        assert!(sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{sum}");
+        assert!(manifest.lines().any(|l| l.starts_with("hidshim = ") && l.contains("tag = ")));
     }
 
     #[test]

@@ -22,16 +22,20 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked --no-default-features --features easyrazer-ui/glow
       - run: cargo test --workspace --locked
       - run: cargo test --locked -p easyrazer-backend -p easyrazer-ui --no-default-features --features easyrazer-ui/glow
-      # The service builds in the hidshim drivers of the release its hidshim tag names.
+      # The service builds in the hidshim drivers of its hidshim tag, checked against the
+      # checksum kept beside the tag, not against one from the same release.
       - name: hidshim drivers
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag=$(sed -n 's/^hidshim = .*tag = "\([^"]*\)".*/\1/p' crates/backend/Cargo.toml)
+          manifest=crates/backend/Cargo.toml
+          tag=$(sed -n 's/^hidshim = .*tag = "\([^"]*\)".*/\1/p' "$manifest")
+          sum=$(sed -n 's/^drivers-sha256 = "\([0-9a-f]\{64\}\)"$/\1/p' "$manifest")
+          test -n "$tag" && test -n "$sum"
           dir="$RUNNER_TEMP/hidshim"
-          gh release download "$tag" --repo janeblower/hidshim --pattern hidshim-drivers.zip --pattern SHA256SUMS --dir "$dir"
-          (cd "$dir" && grep ' \*\?hidshim-drivers.zip$' SHA256SUMS | sha256sum -c -)
+          gh release download "$tag" --repo janeblower/hidshim --pattern hidshim-drivers.zip --dir "$dir"
+          echo "$sum  $dir/hidshim-drivers.zip" | sha256sum -c -
           unzip -q "$dir/hidshim-drivers.zip" -d "$dir/drivers"
           echo "HIDSHIM_DRIVER_DIR=$dir/drivers" >> "$GITHUB_ENV"
       - run: cargo clippy -p easyrazer-service --features drivers --all-targets --locked

@@ -3,7 +3,7 @@
 use super::handle::owned;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::null_mut;
@@ -12,6 +12,7 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
@@ -52,6 +53,17 @@ fn info(handle: &OwnedHandle) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
         return Err(io::Error::last_os_error());
     }
     Ok(info)
+}
+
+/// The Windows directory as the system knows it, whatever the environment says.
+pub fn windows_dir() -> io::Result<std::path::PathBuf> {
+    let mut buffer = [0u16; 260];
+    // SAFETY: the buffer is writable for the length passed.
+    let len = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 || len >= buffer.len() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len])))
 }
 
 /// `dir` is a directory of its own, not a junction or a link to another one.
@@ -223,6 +235,12 @@ mod tests {
             .arg(target)
             .output()
             .is_ok_and(|o| o.status.success())
+    }
+
+    #[test]
+    fn the_windows_directory_comes_from_the_system() {
+        let dir = windows_dir().unwrap();
+        assert!(dir.join("System32").is_dir(), "{}", dir.display());
     }
 
     #[test]
