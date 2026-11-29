@@ -52,6 +52,16 @@ pub fn privileged(sight: Option<Sight>, now: Instant, secure: impl FnOnce() -> b
     }
 }
 
+/// Whether the console may show the secure desktop: its watcher said so lately, or said nothing
+/// lately. Key depth and codes are not shown meanwhile; an elevated window does not count, the
+/// window itself being one.
+pub fn secure_desktop(sight: Option<Sight>, now: Instant) -> bool {
+    match sight {
+        Some(s) if now.saturating_duration_since(s.at) <= STALE => s.secure,
+        _ => true,
+    }
+}
+
 /// `privileged` by the watcher alone, or the scene changed less than `SETTLE` ago: asked before
 /// every output of the engine, so it looks at nothing but the last report.
 pub fn unsettled(sight: Option<Sight>, now: Instant) -> bool {
@@ -302,6 +312,11 @@ impl Watchers {
         unsettled(self.console_sight(), Instant::now())
     }
 
+    /// `secure_desktop` for the console now.
+    pub fn secure_desktop(&self) -> bool {
+        secure_desktop(self.console_sight(), Instant::now())
+    }
+
     /// Whether keys may now only type themselves; `secure` is the service's own look at the
     /// console, asked only if the watcher sees nothing.
     pub fn privileged(&self, secure: impl FnOnce() -> bool) -> bool {
@@ -378,6 +393,17 @@ mod tests {
         for (i, (sight, secure, plain)) in table.into_iter().enumerate() {
             assert_eq!(privileged(sight, now, || secure), plain, "row {i}");
         }
+    }
+
+    #[test]
+    fn depth_is_hidden_unless_the_watcher_lately_saw_the_users_desktop() {
+        let now = Instant::now();
+        let stale = now - STALE - Duration::from_millis(1);
+        assert!(secure_desktop(None, now));
+        assert!(secure_desktop(sight(true, false, now), now));
+        assert!(secure_desktop(sight(false, false, stale), now));
+        assert!(!secure_desktop(sight(false, false, now), now));
+        assert!(!secure_desktop(sight(false, true, now), now), "the High window itself is elevated");
     }
 
     #[test]

@@ -29,8 +29,12 @@ pub struct Outcome {
     pub parked: Option<bool>,
 }
 
+/// The watcher's word on the secure desktop; see `Desktop::watch_with`.
+type Watcher = Box<dyn Fn() -> bool + Send + Sync>;
+
 pub struct Desktop {
     sessions: Mutex<Sessions>,
+    watcher: OnceLock<Watcher>,
     /// The console session and whether the secure desktop was up there, and when it was seen.
     scan: Mutex<Option<(Instant, u32, bool)>>,
 }
@@ -47,8 +51,16 @@ impl Desktop {
         }
         Self {
             sessions: Mutex::new(sessions),
+            watcher: OnceLock::new(),
             scan: Mutex::default(),
         }
+    }
+
+    /// Also hides what is typed while `secure` says the console may show the secure desktop:
+    /// the watcher sees the input desktop switch at once, the process scan up to 250 ms later.
+    /// Set once.
+    pub fn watch_with(&self, secure: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.watcher.set(Box::new(secure));
     }
 
     /// Whether the keyboards should stay in hardware mode now.
@@ -91,7 +103,9 @@ impl Desktop {
         let secure = OnceLock::new();
         move |peer| {
             sees_input(peer, console, locked)
-                && !*secure.get_or_init(|| console.is_none_or(|c| self.secure_ui(c)))
+                && !*secure.get_or_init(|| {
+                    self.watcher.get().is_some_and(|w| w()) || console.is_none_or(|c| self.secure_ui(c))
+                })
         }
     }
 
