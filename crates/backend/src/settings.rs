@@ -121,11 +121,14 @@ pub struct Settings {
 pub struct User {
     /// The service brings up the tray when the user logs on.
     pub tray_autostart: bool,
+    /// The user declined to take over the settings of the app before the service; another
+    /// user may still bring theirs.
+    pub legacy_declined: bool,
 }
 
 impl Default for User {
     fn default() -> Self {
-        Self { tray_autostart: true }
+        Self { tray_autostart: true, legacy_declined: false }
     }
 }
 
@@ -265,15 +268,20 @@ impl Settings {
         self.users.get(sid).cloned().unwrap_or_default()
     }
 
-    /// Replaces everything shared with `old`, the settings of the app before the service; the
-    /// users' own settings stay. Keyboards connected meanwhile claim their data again.
-    pub fn take_over(&mut self, old: Settings) -> Migrated {
+    /// Takes the keyboards and the language over from the app before the service, as
+    /// [`crate::legacy::admit`] let them through; everything else stays. Keyboards connected
+    /// meanwhile claim their data again.
+    pub fn take_over(&mut self, old: crate::legacy::Admitted) -> Migrated {
         let migrated = Migrated {
             keyboards: old.devices.len() + old.legacy.len(),
             profiles: old.devices.values().chain(old.legacy.values()).map(|d| d.profiles.len()).sum(),
         };
-        let users = std::mem::take(&mut self.users);
-        *self = Settings { users, legacy_asked: true, ..old };
+        self.devices = old.devices;
+        self.legacy = old.legacy;
+        if old.language.is_some() {
+            self.language = old.language;
+        }
+        self.legacy_asked = true;
         migrated
     }
 }
@@ -349,22 +357,7 @@ pub fn use_dir(dir: PathBuf) {
 
 /// Whether the settings are the service's, in its data directory.
 pub fn in_service_dir() -> bool {
-    #[cfg(test)]
-    return SERVICE_DIR.with(std::cell::Cell::get);
-    #[cfg(not(test))]
     DIR.get().is_some()
-}
-
-#[cfg(test)]
-thread_local! {
-    static SERVICE_DIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Makes this test thread's settings count as the service's, for what the service alone
-/// offers; files are still opened as a user's.
-#[cfg(test)]
-pub(crate) fn pretend_service_dir(on: bool) {
-    SERVICE_DIR.with(|c| c.set(on));
 }
 
 /// Only SYSTEM and administrators, as the service's data directory; protected, so a file
@@ -382,7 +375,7 @@ enum Guard {
 }
 
 fn guard() -> Guard {
-    if DIR.get().is_some() { Guard::Service } else { Guard::User }
+    if in_service_dir() { Guard::Service } else { Guard::User }
 }
 
 pub fn dir() -> Option<PathBuf> {
@@ -417,44 +410,63 @@ fn path() -> Option<PathBuf> {
     dir().map(|d| d.join("settings.json"))
 }
 
-/// A damaged file is set aside, not overwritten: the next save would destroy the only copy of the app-only profiles.
-pub fn load() -> Settings {
-    path().map_or_else(Settings::default, |p| load_from(&p, guard()))
+/// A damaged file is set aside, not overwritten: the next save would destroy the only copy of
+/// the app-only profiles. A file that cannot be read now is an error, never the defaults: the
+/// first save would replace it with them.
+pub fn load() -> Result<Settings, String> {
+    path().map_or_else(|| Ok(Settings::default()), |p| load_from(&p, guard()))
 }
 
 fn seconds() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-fn read(p: &Path, guard: Guard) -> std::io::Result<String> {
-    let bytes = match guard {
-        Guard::Service => crate::sys::read_plain(p, MAX_FILE)?,
-        Guard::User => std::fs::read(p)?,
-    };
-    String::from_utf8(bytes).map_err(|_| std::io::ErrorKind::InvalidData.into())
+/// Tries a few times: an antivirus or a backup tool may hold the file for a moment.
+const READ_TRIES: u32 = 5;
+const READ_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
+
+fn read(p: &Path, guard: Guard) -> std::io::Result<Vec<u8>> {
+    let mut tries = 0;
+    loop {
+        let read = match guard {
+            Guard::Service => crate::sys::read_plain(p, MAX_FILE),
+            Guard::User => std::fs::read(p),
+        };
+        match read {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound && e.kind() != std::io::ErrorKind::InvalidData && tries + 1 < READ_TRIES => {
+                tries += 1;
+                std::thread::sleep(READ_PAUSE);
+            }
+            other => return other,
+        }
+    }
 }
 
-fn load_from(p: &Path, guard: Guard) -> Settings {
+fn load_from(p: &Path, guard: Guard) -> Result<Settings, String> {
     // Through a linked directory even renaming the file aside would touch someone else's.
-    if guard == Guard::Service && crate::sys::check_plain_dir(p.parent().unwrap_or(p)).is_err() {
-        return Settings::default();
+    if guard == Guard::Service {
+        crate::sys::check_plain_dir(p.parent().unwrap_or(p)).map_err(|e| e.to_string())?;
     }
-    let text = match read(p, guard) {
-        Ok(text) => text,
+    let bytes = match read(p, guard) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Settings::default()),
         // A link or a second name is moved out of the way unread; renaming moves the entry,
         // not what it points to.
         Err(e) if guard == Guard::Service && e.kind() == std::io::ErrorKind::InvalidData => {
-            let _ = std::fs::rename(p, p.with_file_name(format!("settings.json.untrusted-{}", seconds())));
-            return Settings::default();
+            std::fs::rename(p, p.with_file_name(format!("settings.json.untrusted-{}", seconds())))
+                .map_err(|r| format!("{e}; cannot move it aside: {r}"))?;
+            return Ok(Settings::default());
         }
-        Err(_) => return Settings::default(),
+        Err(e) => return Err(format!("{}: {e}", p.display())),
     };
-    let Some(s) = serde_json::from_str(&text).ok().and_then(|s| migrate(s, &text)) else {
-        let _ = std::fs::rename(p, p.with_file_name(format!("settings.json.bad-{}", seconds())));
-        return Settings::default();
+    let text = String::from_utf8(bytes).ok();
+    let Some((s, text)) = text.and_then(|t| serde_json::from_str(&t).ok().and_then(|s| migrate(s, &t)).map(|s| (s, t))) else {
+        std::fs::rename(p, p.with_file_name(format!("settings.json.bad-{}", seconds())))
+            .map_err(|e| format!("{} is damaged and cannot be moved aside: {e}", p.display()))?;
+        return Ok(Settings::default());
     };
     backup(p, &s, &text, guard);
-    s
+    Ok(s)
 }
 
 #[cfg(test)]
@@ -596,7 +608,7 @@ mod tests {
         let p = dir.join("settings.json");
         let text = r#"{"profiles":[{"id":1,"name":"p1","slot":300}],"confirm_write":false}"#;
         std::fs::write(&p, text).unwrap();
-        assert_eq!(load_from(&p, Guard::User), Settings::default());
+        assert_eq!(load_from(&p, Guard::User).unwrap(), Settings::default());
         assert!(!p.exists(), "the next save must not overwrite the only copy");
         let bad: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().into_string().unwrap()).collect();
         assert!(bad.iter().any(|n| n.starts_with("settings.json.bad-")), "{bad:?}");
@@ -646,24 +658,41 @@ mod tests {
     }
 
     #[test]
-    fn taking_over_keeps_the_users_own_settings_and_closes_the_question() {
-        let mut s = Settings::default();
+    fn taking_over_replaces_only_keyboards_and_language() {
+        let mut s = Settings { confirm_write: false, unverified_writes: false, ..Settings::default() };
         s.claim("PM1", 0x0266);
-        s.users.insert("S-1-5-21-9".into(), User { tray_autostart: false });
-        let migrated = s.take_over(parse_legacy(OLD).unwrap());
-        assert_eq!(migrated, Migrated { keyboards: 2, profiles: 2 });
+        s.users.insert("S-1-5-21-9".into(), User { tray_autostart: false, ..User::default() });
+        let mut old = crate::legacy::Admitted::default();
+        old.legacy.insert(0x0266, DeviceData { pid: 0x0266, profiles: vec![profile(1, None)], ..Default::default() });
+        old.language = Some("ru".into());
+        let migrated = s.take_over(old);
+        assert_eq!(migrated, Migrated { keyboards: 1, profiles: 1 });
         assert!(s.legacy_asked);
         assert!(s.devices.is_empty(), "a keyboard connected meanwhile claims its data again");
+        assert_eq!((s.language.as_deref(), s.confirm_write), (Some("ru"), false));
         assert!(!s.user("S-1-5-21-9").tray_autostart);
         assert!(s.claim("PM1", 0x0266));
         assert_eq!(s.devices["PM1"].profiles[0].id, 1);
     }
 
     #[test]
+    fn a_file_that_cannot_be_read_now_is_an_error_and_a_missing_one_the_defaults() {
+        let dir = Scratch::new("unreadable");
+        let p = dir.0.join("settings.json");
+        assert_eq!(load_from(&p, Guard::User).unwrap(), Settings::default());
+        std::fs::write(&p, r#"{"confirm_write": false}"#).unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+        assert!(load_from(&p, Guard::User).is_err(), "a held file must not read as the defaults");
+        drop(held);
+        assert!(!load_from(&p, Guard::User).unwrap().confirm_write);
+    }
+
+    #[test]
     fn users_have_their_own_tray_switch_on_by_default() {
         let mut s = Settings::default();
         assert!(s.user("S-1-5-21-1").tray_autostart);
-        s.users.insert("S-1-5-21-2".into(), User { tray_autostart: false });
+        s.users.insert("S-1-5-21-2".into(), User { tray_autostart: false, ..User::default() });
         let back = parse(&serde_json::to_string(&s).unwrap());
         assert!(!back.user("S-1-5-21-2").tray_autostart);
         assert!(back.user("S-1-5-21-1").tray_autostart);
@@ -699,11 +728,11 @@ mod tests {
         std::fs::write(&elsewhere, r#"{"confirm_write": false}"#).unwrap();
         let p = dir.0.join("settings.json");
         std::fs::hard_link(&elsewhere, &p).unwrap();
-        assert_eq!(load_from(&p, Guard::Service), Settings::default());
+        assert_eq!(load_from(&p, Guard::Service).unwrap(), Settings::default());
         assert!(!p.exists());
         assert!(dir.names().iter().any(|n| n.starts_with("settings.json.untrusted-")), "{:?}", dir.names());
         assert!(std::fs::read(&elsewhere).is_ok(), "the other name is left alone");
-        assert!(!load_from(&elsewhere, Guard::User).confirm_write, "a user's own file may be anything");
+        assert!(!load_from(&elsewhere, Guard::User).unwrap().confirm_write, "a user's own file may be anything");
     }
 
     #[test]
@@ -717,7 +746,7 @@ mod tests {
         let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&target).output().unwrap();
         assert!(made.status.success());
         let p = link.join("settings.json");
-        assert!(load_from(&p, Guard::Service).confirm_write);
+        assert!(load_from(&p, Guard::Service).is_err(), "neither defaults to be saved over it");
         assert!(save_to(&p, &Settings::default(), Guard::Service).is_err());
         assert_eq!(std::fs::read_to_string(target.join("settings.json")).unwrap(), theirs);
     }
@@ -730,7 +759,7 @@ mod tests {
         save_to(&p, &s, Guard::User).unwrap();
         s.confirm_write = false;
         save_to(&p, &s, Guard::User).unwrap();
-        assert_eq!(load_from(&p, Guard::User), s);
+        assert_eq!(load_from(&p, Guard::User).unwrap(), s);
         assert_eq!(dir.names(), ["settings.json"]);
     }
 
@@ -831,7 +860,7 @@ mod tests {
             dev_recent: vec!["get_mode".into()],
             dev_traffic: Some(DevTraffic { columns: vec!["time".into(), "name".into()], show: "e".into(), background: true }),
             last_device: Some("PM1".into()),
-            users: [("S-1-5-21-1-2-3-1001".into(), User { tray_autostart: false })].into(),
+            users: [("S-1-5-21-1-2-3-1001".into(), User { tray_autostart: false, legacy_declined: true })].into(),
             legacy_asked: true,
         };
         assert_eq!(parse(&serde_json::to_string(&s).unwrap()), s);

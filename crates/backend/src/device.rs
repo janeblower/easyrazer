@@ -212,7 +212,9 @@ impl Device {
         self.backed_up.clear();
         self.synced = false;
         self.ram = None;
-        let _ = self.save();
+        if let Err(e) = self.save() {
+            self.restore_error = Some(e);
+        }
         if self.control.is_some() && !self.synapse {
             self.reload();
             self.sync_engine();
