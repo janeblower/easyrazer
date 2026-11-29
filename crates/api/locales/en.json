@@ -109,6 +109,7 @@
     "path": "Key output",
     "viaDriver": "Through the driver",
     "viaSendInput": "Through SendInput",
+    "firmwareTypes": "Without the virtual keyboard, the keyboard's firmware types in UAC prompts and administrator windows, with the remaps stored in it. Install the driver so only plain keys reach them.",
     "driver": "Virtual keyboard",
     "driverReady": "Ready",
     "driverMissing": "Not installed",
