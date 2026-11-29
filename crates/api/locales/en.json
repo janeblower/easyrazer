@@ -106,15 +106,12 @@
     "driver": "Virtual keyboard",
     "driverReady": "Ready",
     "driverMissing": "Not installed",
-    "driverOutdated": "Needs hidshim {version}",
-    "driverManual": "hidshim was installed by hand: remove it and install it from here",
     "driverStuck": "Did not start; a restart may be needed",
     "install": "Install keyboard",
     "why": {
       "checking": "Checking the driver…",
-      "noDriver": "Install hidshim to type through the driver.",
+      "noDriver": "Install the hidshim driver to type through it.",
       "noKeyboard": "The virtual keyboard is not installed. Install it in the driver block below.",
-      "outdated": "Update hidshim to {version} to enable the virtual keyboard.",
       "needsAdmin": "Run EasyRazer as administrator to type through the driver.",
       "error": "The driver failed. Trying again in {seconds} s.",
       "starting": "Connecting to the driver…"
@@ -123,20 +120,15 @@
   "gamepad": {
     "checkingDriver": "Checking hidshim…",
     "driverMissing": "The gamepad needs the hidshim driver.",
-    "driverOutdated": "hidshim {version} is installed; the gamepad needs 0.3.0 or later.",
-    "driverOutdatedShort": "Outdated ({version})",
-    "update": "Update hidshim",
     "install": "Install hidshim",
-    "updateAvailable": "hidshim {version} is available",
-    "updatePatch": "Update",
-    "updating": "Updating hidshim…",
+    "viaInstaller": "The hidshim drivers come with EasyRazer's installer; this copy cannot install or remove them.",
     "installing": "Installing hidshim…",
     "driverInstalled": "Installed",
     "driverNotInstalled": "Not installed",
     "uninstall": "Uninstall hidshim",
     "uninstalling": "Uninstalling hidshim…",
     "uninstallTitle": "Uninstall hidshim?",
-    "uninstallText": "The gamepad stops working in EasyRazer. The driver is removed from Windows and hidshim from the installed apps.",
+    "uninstallText": "The gamepad stops working in EasyRazer, and keys are typed without the virtual keyboard. The driver is removed from Windows.",
     "retry": "Retry",
     "legacyTitle": "Remove HIDMaestro?",
     "legacyText": "HIDMaestro, the driver earlier versions of EasyRazer used, is still installed. EasyRazer no longer needs it.",
@@ -325,6 +317,13 @@
     "hex": "Color code"
   },
   "dialogs": {
+    "legacy": {
+      "title": "Bring over your settings?",
+      "text": "EasyRazer now keeps its settings in its service, shared by every user of this PC. Your profiles, macros and settings from before are in {path}. Bring them over? This is asked once, and the answer applies to everyone.",
+      "yes": "Bring over",
+      "no": "Start fresh",
+      "done": "Brought over keyboards: {keyboards}, profiles: {profiles}."
+    },
     "autostart": {
       "title": "Start EasyRazer with Windows?",
       "text": "It will stay in the tray and bring the lighting back by itself.",
@@ -358,7 +357,6 @@
     "devLogSize": "Developer log size, commands",
     "devMode": "Developer mode",
     "unverifiedWrites": "Write to unverified keyboards",
-    "driverBoot": "Start the driver with Windows",
     "groups": { "app": "App", "updates": "Updates", "keyboard": "Keyboard", "gamepad": "Virtual gamepad and keyboard", "dev": "For developers" },
     "hints": {
       "onClose": "In the tray EasyRazer keeps watching the keyboard and restores the lighting after a reconnect.",
@@ -366,8 +364,7 @@
       "watchSynapse": "While Razer Synapse is running, EasyRazer says so and does not write to the keyboard.",
       "confirmWrite": "The keyboard's flash memory wears out with rewrites.",
       "wheelVolume": "In driver mode only. Off: no mouse hook is installed, so Windows does not route every mouse event through the app, and the keyboard wheel scrolls windows instead of changing the volume.",
-      "driver": "The driver that lets keys act as a gamepad and type through a virtual keyboard. It is listed among installed apps and can be removed there.",
-      "driverBoot": "Windows drops the gamepad on restart. With this on, hidshim brings it back at boot, and EasyRazer does not ask for administrator rights to restore it.",
+      "driver": "The driver that lets keys act as a gamepad and type through a virtual keyboard. EasyRazer's service installs it and brings it back after a restart.",
       "devMode": "A panel with HID traffic and device details, raw bytes in the editors.",
       "unverifiedWrites": "For models not yet checked on hardware. Writes go to RAM only, never to flash, and are gone after a reconnect."
     }

@@ -209,6 +209,12 @@ impl App {
         crate::settings::reload(self);
         self.load_devices();
         self.load_macros();
+        crate::legacy::check(self);
+    }
+
+    /// Reads everything from the service again, as after reconnecting.
+    pub fn restart(&mut self) {
+        self.start();
     }
 
     /// Key depth while the window is seen, the HID log too in developer mode.

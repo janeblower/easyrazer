@@ -2,7 +2,7 @@
 
 use crate::dto::{
     Actuation, AppSettings, DevKey, DeviceInfo, DevicesView, Edits, HypershiftEdits, ImportView,
-    KeyPath, LightingState, MacroState, ProfilesView, Status, WriteResult,
+    KeyPath, LightingState, MacroState, Migrated, ProfilesView, Status, TrayInfo, WriteResult,
 };
 use crate::gamepad::{Config, DriverStatus, Input};
 use crate::settings::{CloseAction, DevPanel, DevTraffic, DevWindow};
@@ -17,6 +17,12 @@ api! {
     medium fn ping() -> String;
     /// Returns `text`; for checking that only High clients get through.
     high fn echo_high(text: String) -> String;
+    /// What the tray menu shows to the user who asks.
+    medium fn tray_info() -> TrayInfo;
+    /// Whether the service brings up the tray when this user logs on. Only the asking user's
+    /// own switch, known by the SID of its token: harmless, since anyone of that user can end
+    /// the tray anyway.
+    medium fn set_tray_autostart(on: bool) -> ();
 
     /// The keyboard `id`, or the idle status of none.
     high fn status(id: Option<String>) -> Status;
@@ -71,6 +77,13 @@ api! {
     high fn set_wheel_volume(on: bool) -> ();
     high fn set_unverified_writes(on: bool) -> ();
     high fn set_language(language: String) -> ();
+    /// Nobody has yet been asked to bring the settings of the app before the service over.
+    high fn legacy_pending() -> bool;
+    /// Takes over the settings in `text`, read by the window from the user's own
+    /// `%APPDATA%\EasyRazer\settings.json`; refused once anyone answered.
+    high fn migrate_legacy(text: String) -> Migrated;
+    /// The settings of the app before the service are not wanted, or there are none.
+    high fn skip_legacy() -> ();
 
     high fn profiles(id: String) -> ProfilesView;
     high fn load_profile(id: String, profile: u32) -> ProfilesView;
@@ -90,13 +103,12 @@ api! {
     high fn set_gamepad_config(id: String, profile: u32, config: Config) -> ();
     /// Key depth the pad sees; only for a window on the console's desktop.
     high fn gamepad_input(id: String) -> Input;
-    high fn gamepad_driver() -> DriverStatus;
-    high fn install_gamepad_driver(replace: bool) -> ();
-    high fn set_gamepad_driver_boot(on: bool) -> ();
-    high fn uninstall_gamepad_driver() -> ();
-    /// A newer hidshim patch than the installed one.
-    high fn gamepad_driver_update() -> Option<String>;
-    high fn update_gamepad_driver() -> ();
+    /// The hidshim drivers of the pad and the keyboard.
+    high fn driver_status() -> DriverStatus;
+    /// Installs the drivers built into the service, or brings them up to date;
+    /// `replace_legacy` removes HIDMaestro first.
+    high fn install_drivers(replace_legacy: bool) -> ();
+    high fn uninstall_drivers() -> ();
 
     high fn set_dev_mode(on: bool) -> ();
     high fn set_dev_log_size(size: usize) -> ();
@@ -209,6 +221,8 @@ mod tests {
             echo_high {
                 text: "x\"y".into(),
             },
+            tray_info {},
+            set_tray_autostart { on: false },
             status { id: Some(id()) },
             status { id: None },
             devices {},
@@ -274,6 +288,11 @@ mod tests {
             set_language {
                 language: "ru".into(),
             },
+            legacy_pending {},
+            migrate_legacy {
+                text: "{\"devices\":{}}".into(),
+            },
+            skip_legacy {},
             profiles { id: id() },
             load_profile {
                 id: id(),
@@ -320,12 +339,11 @@ mod tests {
                 config,
             },
             gamepad_input { id: id() },
-            gamepad_driver {},
-            install_gamepad_driver { replace: true },
-            set_gamepad_driver_boot { on: true },
-            uninstall_gamepad_driver {},
-            gamepad_driver_update {},
-            update_gamepad_driver {},
+            driver_status {},
+            install_drivers {
+                replace_legacy: true,
+            },
+            uninstall_drivers {},
             set_dev_mode { on: true },
             set_dev_log_size { size: 20_000 },
             set_dev_panel { panel },
@@ -386,7 +404,7 @@ mod tests {
             .filter(|(_, level)| *level == Level::Medium)
             .map(|(name, _)| *name)
             .collect();
-        assert_eq!(medium, ["ping"]);
+        assert_eq!(medium, ["ping", "tray_info", "set_tray_autostart"]);
         for req in samples() {
             let listed = Request::METHODS.iter().find(|(n, _)| *n == req.name());
             assert_eq!(listed.map(|(_, level)| *level), Some(req.level()));

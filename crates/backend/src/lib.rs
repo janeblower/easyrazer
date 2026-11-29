@@ -14,6 +14,7 @@ mod dynamic_lighting;
 pub mod engine;
 mod focus;
 pub mod gamepad;
+pub mod legacy;
 mod hidout;
 mod profiles;
 pub mod serve;

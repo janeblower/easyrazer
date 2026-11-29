@@ -1,4 +1,5 @@
-//! EasyRazer's own settings: `%APPDATA%\EasyRazer\settings.json`.
+//! EasyRazer's own settings: the service's `%ProgramData%\EasyRazer\settings.json`, or
+//! `%APPDATA%\EasyRazer\settings.json` of a window that runs the engine itself.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use razer_core::lighting::Rgb;
 use razer_core::profiles::Snapshot;
 use serde::{Deserialize, Serialize};
 
+pub use easyrazer_api::dto::Migrated;
 pub use easyrazer_api::settings::{CloseAction, DEV_LOG_SIZE, DEV_LOG_SIZES, DEV_RECENT_MAX, DevPanel, DevTraffic, DevWindow, Dock, Macro, Rapid, SnapTap};
 
 /// An unknown value must not reset the whole file.
@@ -106,6 +108,28 @@ pub struct Settings {
     pub dev_traffic: Option<DevTraffic>,
     /// The keyboard picked last; the window starts on it.
     pub last_device: Option<String>,
+    /// What is each user's own, by the SID of the user's token.
+    #[serde(deserialize_with = "lenient")]
+    pub users: BTreeMap<String, User>,
+    /// Someone answered whether to take over the settings of the app before the service.
+    pub legacy_asked: bool,
+}
+
+/// The settings of one user; the rest is shared by everyone on the machine.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct User {
+    /// The service brings up the tray when the user logs on.
+    pub tray_autostart: bool,
+    /// The user declined to take over the settings of the app before the service; another
+    /// user may still bring theirs.
+    pub legacy_declined: bool,
+}
+
+impl Default for User {
+    fn default() -> Self {
+        Self { tray_autostart: true, legacy_declined: false }
+    }
 }
 
 impl Default for Settings {
@@ -129,6 +153,8 @@ impl Default for Settings {
             dev_recent: Vec::new(),
             dev_traffic: None,
             last_device: None,
+            users: BTreeMap::new(),
+            legacy_asked: false,
         }
     }
 }
@@ -195,10 +221,10 @@ fn migrate(mut s: Settings, text: &str) -> Option<Settings> {
 }
 
 /// The old file stays next to the new one: a downgrade or a bad migration must not cost the app-only profiles.
-fn backup(p: &Path, s: &Settings, text: &str) {
+fn backup(p: &Path, s: &Settings, text: &str, guard: Guard) {
     let v1 = p.with_file_name("settings.json.v1");
-    if s.devices.is_empty() && !s.legacy.is_empty() && !v1.exists() {
-        let _ = std::fs::write(v1, text);
+    if s.devices.is_empty() && !s.legacy.is_empty() && std::fs::symlink_metadata(&v1).is_err() {
+        let _ = write(&v1, text.as_bytes(), guard);
     }
 }
 
@@ -236,6 +262,39 @@ impl Settings {
     pub fn put(&mut self, id: &str, d: &DeviceData) {
         self.devices.insert(id.to_string(), d.clone());
     }
+
+    /// The user's own settings; the defaults for one not seen before.
+    pub fn user(&self, sid: &str) -> User {
+        self.users.get(sid).cloned().unwrap_or_default()
+    }
+
+    /// Takes the keyboards and the language over from the app before the service, as
+    /// [`crate::legacy::admit`] let them through; everything else stays. Keyboards connected
+    /// meanwhile claim their data again.
+    pub fn take_over(&mut self, old: crate::legacy::Admitted) -> Migrated {
+        let migrated = Migrated {
+            keyboards: old.devices.len() + old.legacy.len(),
+            profiles: old.devices.values().chain(old.legacy.values()).map(|d| d.profiles.len()).sum(),
+        };
+        self.devices = old.devices;
+        self.legacy = old.legacy;
+        if old.language.is_some() {
+            self.language = old.language;
+        }
+        self.legacy_asked = true;
+        migrated
+    }
+}
+
+/// The settings of the app before the service in `text`; `None` when they are not readable
+/// as such.
+pub fn parse_legacy(text: &str) -> Option<Settings> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    let s = serde_json::from_value(value).ok()?;
+    migrate(s, text)
 }
 
 impl DeviceData {
@@ -290,9 +349,33 @@ impl DeviceData {
 static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Keeps the settings in `dir` instead of `%APPDATA%\EasyRazer`, as the service does with its
-/// data directory. Set before the first load; later calls are ignored.
+/// data directory. Set before the first load; later calls are ignored. Files there are kept
+/// as the service's own: links are refused, and new files get [`FILE_SDDL`].
 pub fn use_dir(dir: PathBuf) {
     let _ = DIR.set(dir);
+}
+
+/// Whether the settings are the service's, in its data directory.
+pub fn in_service_dir() -> bool {
+    DIR.get().is_some()
+}
+
+/// Only SYSTEM and administrators, as the service's data directory; protected, so a file
+/// moved in keeps nothing it inherited elsewhere.
+const FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+/// Far above any real settings file; the window sends no more than 1 MiB of old settings.
+const MAX_FILE: u64 = 64 << 20;
+
+/// How a settings file is opened: as the service's, which a planted link must not redirect,
+/// or as a user's own, where links are the user's business.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Guard {
+    Service,
+    User,
+}
+
+fn guard() -> Guard {
+    if in_service_dir() { Guard::Service } else { Guard::User }
 }
 
 pub fn dir() -> Option<PathBuf> {
@@ -327,20 +410,63 @@ fn path() -> Option<PathBuf> {
     dir().map(|d| d.join("settings.json"))
 }
 
-/// A damaged file is set aside, not overwritten: the next save would destroy the only copy of the app-only profiles.
-pub fn load() -> Settings {
-    path().map_or_else(Settings::default, |p| load_from(&p))
+/// A damaged file is set aside, not overwritten: the next save would destroy the only copy of
+/// the app-only profiles. A file that cannot be read now is an error, never the defaults: the
+/// first save would replace it with them.
+pub fn load() -> Result<Settings, String> {
+    path().map_or_else(|| Ok(Settings::default()), |p| load_from(&p, guard()))
 }
 
-fn load_from(p: &Path) -> Settings {
-    let Ok(text) = std::fs::read_to_string(p) else { return Settings::default() };
-    let Some(s) = serde_json::from_str(&text).ok().and_then(|s| migrate(s, &text)) else {
-        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let _ = std::fs::rename(p, p.with_file_name(format!("settings.json.bad-{secs}")));
-        return Settings::default();
+fn seconds() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Tries a few times: an antivirus or a backup tool may hold the file for a moment.
+const READ_TRIES: u32 = 5;
+const READ_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
+
+fn read(p: &Path, guard: Guard) -> std::io::Result<Vec<u8>> {
+    let mut tries = 0;
+    loop {
+        let read = match guard {
+            Guard::Service => crate::sys::read_plain(p, MAX_FILE),
+            Guard::User => std::fs::read(p),
+        };
+        match read {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound && e.kind() != std::io::ErrorKind::InvalidData && tries + 1 < READ_TRIES => {
+                tries += 1;
+                std::thread::sleep(READ_PAUSE);
+            }
+            other => return other,
+        }
+    }
+}
+
+fn load_from(p: &Path, guard: Guard) -> Result<Settings, String> {
+    // Through a linked directory even renaming the file aside would touch someone else's.
+    if guard == Guard::Service {
+        crate::sys::check_plain_dir(p.parent().unwrap_or(p)).map_err(|e| e.to_string())?;
+    }
+    let bytes = match read(p, guard) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Settings::default()),
+        // A link or a second name is moved out of the way unread; renaming moves the entry,
+        // not what it points to.
+        Err(e) if guard == Guard::Service && e.kind() == std::io::ErrorKind::InvalidData => {
+            std::fs::rename(p, p.with_file_name(format!("settings.json.untrusted-{}", seconds())))
+                .map_err(|r| format!("{e}; cannot move it aside: {r}"))?;
+            return Ok(Settings::default());
+        }
+        Err(e) => return Err(format!("{}: {e}", p.display())),
     };
-    backup(p, &s, &text);
-    s
+    let text = String::from_utf8(bytes).ok();
+    let Some((s, text)) = text.and_then(|t| serde_json::from_str(&t).ok().and_then(|s| migrate(s, &t)).map(|s| (s, t))) else {
+        std::fs::rename(p, p.with_file_name(format!("settings.json.bad-{}", seconds())))
+            .map_err(|e| format!("{} is damaged and cannot be moved aside: {e}", p.display()))?;
+        return Ok(Settings::default());
+    };
+    backup(p, &s, &text, guard);
+    Ok(s)
 }
 
 #[cfg(test)]
@@ -350,13 +476,22 @@ fn parse(text: &str) -> Settings {
 
 pub fn save(s: &Settings) -> Result<(), String> {
     let p = path().ok_or("APPDATA is not set")?;
-    if let Some(dir) = p.parent() {
+    save_to(&p, s, guard())
+}
+
+fn save_to(p: &Path, s: &Settings, guard: Guard) -> Result<(), String> {
+    // The service's directory is made by the service, never here.
+    if guard == Guard::User
+        && let Some(dir) = p.parent()
+    {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let text = crate::stored::to_text(s)?;
-    let tmp = p.with_file_name("settings.json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
+    write(p, text.as_bytes(), guard).map_err(|e| e.to_string())
+}
+
+fn write(p: &Path, bytes: &[u8], guard: Guard) -> std::io::Result<()> {
+    crate::sys::replace(p, bytes, (guard == Guard::Service).then_some(FILE_SDDL))
 }
 
 #[cfg(test)]
@@ -473,7 +608,7 @@ mod tests {
         let p = dir.join("settings.json");
         let text = r#"{"profiles":[{"id":1,"name":"p1","slot":300}],"confirm_write":false}"#;
         std::fs::write(&p, text).unwrap();
-        assert_eq!(load_from(&p), Settings::default());
+        assert_eq!(load_from(&p, Guard::User).unwrap(), Settings::default());
         assert!(!p.exists(), "the next save must not overwrite the only copy");
         let bad: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().into_string().unwrap()).collect();
         assert!(bad.iter().any(|n| n.starts_with("settings.json.bad-")), "{bad:?}");
@@ -487,16 +622,145 @@ mod tests {
         let p = dir.join("settings.json");
         let v1 = dir.join("settings.json.v1");
         let s = migrate(parse(OLD), OLD).unwrap();
-        backup(&p, &s, OLD);
+        backup(&p, &s, OLD, Guard::User);
         assert_eq!(std::fs::read_to_string(&v1).unwrap(), OLD);
-        backup(&p, &s, "{}");
+        backup(&p, &s, "{}", Guard::User);
         assert_eq!(std::fs::read_to_string(&v1).unwrap(), OLD, "never overwritten");
         let mut claimed = s.clone();
         claimed.claim("PM1", 0x0266);
         std::fs::remove_file(&v1).unwrap();
-        backup(&p, &claimed, OLD);
+        backup(&p, &claimed, OLD, Guard::User);
         assert!(!v1.exists(), "new layout: nothing to back up");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn old_settings_of_every_format_are_taken_over() {
+        let v1 = parse_legacy(OLD).unwrap();
+        assert_eq!((v1.legacy[&0x0266].profiles[0].id, v1.legacy[&678].profiles[0].id), (1, 7));
+        let before_models = r#"{"profiles": [{"id": 3, "name": "a", "slot": 2, "data": {"normal": {}, "hypershift": {}, "look": null}}], "language": "ru"}"#;
+        let early = parse_legacy(before_models).unwrap();
+        assert_eq!((early.legacy[&LEGACY_MODEL].profiles[0].id, early.language.as_deref()), (3, Some("ru")));
+        let mut current = Settings::default();
+        current.devices.insert("PM1".into(), DeviceData { pid: 0x0266, profiles: vec![profile(4, Some(1))], ..Default::default() });
+        current.close_action = CloseAction::Tray;
+        let text = serde_json::to_string(&current).unwrap();
+        assert_eq!(parse_legacy(&text).unwrap().devices["PM1"].profiles[0].id, 4);
+        let text = r#"{"close_action": "minimize", "watch_synapse": false}"#;
+        assert!(!parse_legacy(text).unwrap().watch_synapse, "an unknown value keeps the rest");
+    }
+
+    #[test]
+    fn what_is_not_old_settings_is_refused() {
+        for text in ["", "{", "[]", "5", "\"settings\"", r#"{"profiles":[{"id":1,"slot":300}]}"#] {
+            assert!(parse_legacy(text).is_none(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn taking_over_replaces_only_keyboards_and_language() {
+        let mut s = Settings { confirm_write: false, unverified_writes: false, ..Settings::default() };
+        s.claim("PM1", 0x0266);
+        s.users.insert("S-1-5-21-9".into(), User { tray_autostart: false, ..User::default() });
+        let mut old = crate::legacy::Admitted::default();
+        old.legacy.insert(0x0266, DeviceData { pid: 0x0266, profiles: vec![profile(1, None)], ..Default::default() });
+        old.language = Some("ru".into());
+        let migrated = s.take_over(old);
+        assert_eq!(migrated, Migrated { keyboards: 1, profiles: 1 });
+        assert!(s.legacy_asked);
+        assert!(s.devices.is_empty(), "a keyboard connected meanwhile claims its data again");
+        assert_eq!((s.language.as_deref(), s.confirm_write), (Some("ru"), false));
+        assert!(!s.user("S-1-5-21-9").tray_autostart);
+        assert!(s.claim("PM1", 0x0266));
+        assert_eq!(s.devices["PM1"].profiles[0].id, 1);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_now_is_an_error_and_a_missing_one_the_defaults() {
+        let dir = Scratch::new("unreadable");
+        let p = dir.0.join("settings.json");
+        assert_eq!(load_from(&p, Guard::User).unwrap(), Settings::default());
+        std::fs::write(&p, r#"{"confirm_write": false}"#).unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+        assert!(load_from(&p, Guard::User).is_err(), "a held file must not read as the defaults");
+        drop(held);
+        assert!(!load_from(&p, Guard::User).unwrap().confirm_write);
+    }
+
+    #[test]
+    fn users_have_their_own_tray_switch_on_by_default() {
+        let mut s = Settings::default();
+        assert!(s.user("S-1-5-21-1").tray_autostart);
+        s.users.insert("S-1-5-21-2".into(), User { tray_autostart: false, ..User::default() });
+        let back = parse(&serde_json::to_string(&s).unwrap());
+        assert!(!back.user("S-1-5-21-2").tray_autostart);
+        assert!(back.user("S-1-5-21-1").tray_autostart);
+        assert!(parse(r#"{"users": 5, "confirm_write": false}"#).users.is_empty(), "unreadable users keep the rest");
+        assert!(parse(r#"{"users": {"S-1-5-21-3": {}}}"#).user("S-1-5-21-3").tray_autostart);
+    }
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("easyrazer-guard-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn names(&self) -> Vec<String> {
+            std::fs::read_dir(&self.0).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_service_moves_a_hard_linked_file_aside_unread() {
+        let dir = Scratch::new("hardlink");
+        let elsewhere = dir.0.join("elsewhere.json");
+        std::fs::write(&elsewhere, r#"{"confirm_write": false}"#).unwrap();
+        let p = dir.0.join("settings.json");
+        std::fs::hard_link(&elsewhere, &p).unwrap();
+        assert_eq!(load_from(&p, Guard::Service).unwrap(), Settings::default());
+        assert!(!p.exists());
+        assert!(dir.names().iter().any(|n| n.starts_with("settings.json.untrusted-")), "{:?}", dir.names());
+        assert!(std::fs::read(&elsewhere).is_ok(), "the other name is left alone");
+        assert!(!load_from(&elsewhere, Guard::User).unwrap().confirm_write, "a user's own file may be anything");
+    }
+
+    #[test]
+    fn the_service_neither_reads_nor_writes_through_a_junction() {
+        let dir = Scratch::new("junction");
+        let target = dir.0.join("target");
+        std::fs::create_dir(&target).unwrap();
+        let theirs = r#"{"confirm_write": false}"#;
+        std::fs::write(target.join("settings.json"), theirs).unwrap();
+        let link = dir.0.join("EasyRazer");
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&target).output().unwrap();
+        assert!(made.status.success());
+        let p = link.join("settings.json");
+        assert!(load_from(&p, Guard::Service).is_err(), "neither defaults to be saved over it");
+        assert!(save_to(&p, &Settings::default(), Guard::Service).is_err());
+        assert_eq!(std::fs::read_to_string(target.join("settings.json")).unwrap(), theirs);
+    }
+
+    #[test]
+    fn saving_replaces_the_file_and_leaves_no_temporary_one() {
+        let dir = Scratch::new("save");
+        let p = dir.0.join("settings.json");
+        let mut s = Settings::default();
+        save_to(&p, &s, Guard::User).unwrap();
+        s.confirm_write = false;
+        save_to(&p, &s, Guard::User).unwrap();
+        assert_eq!(load_from(&p, Guard::User).unwrap(), s);
+        assert_eq!(dir.names(), ["settings.json"]);
     }
 
     #[test]
@@ -596,6 +860,8 @@ mod tests {
             dev_recent: vec!["get_mode".into()],
             dev_traffic: Some(DevTraffic { columns: vec!["time".into(), "name".into()], show: "e".into(), background: true }),
             last_device: Some("PM1".into()),
+            users: [("S-1-5-21-1-2-3-1001".into(), User { tray_autostart: false, legacy_declined: true })].into(),
+            legacy_asked: true,
         };
         assert_eq!(parse(&serde_json::to_string(&s).unwrap()), s);
     }

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use razer_core::rapid::Output;
 use serde::Deserialize;
 
 pub use easyrazer_api::Event;
-pub use easyrazer_api::dto::{Actuation, AppSettings, ApplyResult, BindResult, Edits, ImportView, KeyPath, KeyPathWhy, WriteResult};
+pub use easyrazer_api::dto::{Actuation, AppSettings, ApplyResult, BindResult, Edits, ImportView, KeyPath, KeyPathWhy, TrayInfo, WriteResult};
 pub use easyrazer_api::layout::{KeyView, dev_commands, layout, lighting_layout};
 
 use crate::boards::{self, Boards, DevicesView, Hooks};
@@ -35,7 +36,12 @@ pub struct Backend {
     window_ready: Mutex<Option<Sender<()>>>,
     ready: Mutex<Option<Receiver<()>>>,
     events: SyncSender<Event>,
+    /// The settings are the service's, which alone takes over the app's from before it.
+    service_dir: AtomicBool,
 }
+
+/// More users than one PC has; each may keep settings of their own.
+const MAX_USERS: usize = 64;
 
 /// Events the backend keeps for a reader that falls behind; later ones are dropped.
 const EVENTS: usize = 4096;
@@ -107,32 +113,15 @@ pub fn key_path() -> Option<KeyPath> {
     crate::hidout::current_path()
 }
 
-pub fn gamepad_driver() -> Result<gamepad::drivers::Status, String> {
+pub fn driver_status() -> Result<gamepad::drivers::Status, String> {
     gamepad::drivers::status()
-}
-
-pub fn install_gamepad_driver(replace: bool) -> Result<(), String> {
-    gamepad::drivers::install(replace)
-}
-
-pub fn set_gamepad_driver_boot(on: bool) -> Result<(), String> {
-    gamepad::drivers::set_boot(on)
-}
-
-pub fn uninstall_gamepad_driver() -> Result<(), String> {
-    gamepad::drivers::uninstall()
-}
-
-/// A newer hidshim patch than the installed one.
-pub fn gamepad_driver_update() -> Result<Option<String>, String> {
-    gamepad::drivers::available_update()
 }
 
 impl Backend {
     pub fn new() -> Result<(Arc<Self>, Receiver<Event>), String> {
         let (events, rx) = mpsc::sync_channel(EVENTS);
         let (ready_tx, ready) = mpsc::channel();
-        let settings = settings::load();
+        let settings = settings::load()?;
         wheel::set_enabled(settings.wheel_volume);
         let backend = Self {
             settings: Arc::new(Mutex::new(settings)),
@@ -141,6 +130,7 @@ impl Backend {
             window_ready: Mutex::new(Some(ready_tx)),
             ready: Mutex::new(Some(ready)),
             events,
+            service_dir: AtomicBool::new(settings::in_service_dir()),
         };
         Ok((Arc::new(backend), rx))
     }
@@ -272,10 +262,14 @@ impl Backend {
         settings::lock(&self.settings)
     }
 
+    /// Changes the settings in memory only once the change is saved.
     fn update_settings(&self, f: impl FnOnce(&mut Settings)) -> Result<(), String> {
         let mut s = self.settings();
-        f(&mut s);
-        settings::save(&s)
+        let mut next = s.clone();
+        f(&mut next);
+        settings::save(&next)?;
+        *s = next;
+        Ok(())
     }
 
     fn synapse(&self) -> bool {
@@ -468,10 +462,9 @@ impl Backend {
     }
 
     pub fn set_wheel_volume(&self, on: bool) -> Result<(), String> {
-        let saved = self.update_settings(|s| s.wheel_volume = on);
-        // The value in memory has changed whether or not the file was written.
+        self.update_settings(|s| s.wheel_volume = on)?;
         wheel::set_enabled(on);
-        saved
+        Ok(())
     }
 
     pub fn set_unverified_writes(&self, on: bool) -> Result<(), String> {
@@ -488,6 +481,87 @@ impl Backend {
         self.update_settings(|s| s.language = Some(language))?;
         self.emit(Event::LanguageChanged);
         Ok(())
+    }
+
+    /// What the tray of the user `sid` shows.
+    pub fn tray_info(&self, sid: &str) -> TrayInfo {
+        let s = self.settings();
+        TrayInfo {
+            lang: s.language.clone().unwrap_or_else(|| "en".into()),
+            tray_autostart: s.user(sid).tray_autostart,
+            driver_mode: s.devices.values().any(|d| d.driver_mode),
+        }
+    }
+
+    pub fn set_tray_autostart(&self, sid: &str, on: bool) -> Result<(), String> {
+        self.update_user(sid, |u| u.tray_autostart = on)
+    }
+
+    /// Changes the user's own settings, saving only a change; a new user is refused once
+    /// [`MAX_USERS`] have settings of their own.
+    fn update_user(&self, sid: &str, f: impl FnOnce(&mut settings::User)) -> Result<(), String> {
+        let mut s = self.settings();
+        let mut user = s.user(sid);
+        f(&mut user);
+        if s.users.get(sid).unwrap_or(&settings::User::default()) == &user {
+            return Ok(());
+        }
+        if !s.users.contains_key(sid) && s.users.len() >= MAX_USERS {
+            return Err(format!("settings are kept for at most {MAX_USERS} users"));
+        }
+        let mut next = s.clone();
+        next.users.insert(sid.to_string(), user);
+        settings::save(&next)?;
+        *s = next;
+        Ok(())
+    }
+
+    /// The service has the settings of the app before it to offer `sid`: nobody brought them
+    /// over yet and this user did not decline. A window running the engine itself already has
+    /// them.
+    pub fn legacy_pending(&self, sid: &str) -> bool {
+        let s = self.settings();
+        self.service_dir.load(Ordering::Relaxed) && !s.legacy_asked && !s.user(sid).legacy_declined
+    }
+
+    /// This user does not want theirs; another user may still bring their own.
+    pub fn skip_legacy(&self, sid: &str) -> Result<(), String> {
+        self.update_user(sid, |u| u.legacy_declined = true)
+    }
+
+    /// Takes over the keyboards and the language of the app before the service, once: they
+    /// never replace what was set up in the service since.
+    pub fn migrate_legacy(&self, text: &str) -> Result<settings::Migrated, String> {
+        if !self.service_dir.load(Ordering::Relaxed) {
+            return Err("these are already the settings in use".into());
+        }
+        let old = settings::parse_legacy(text).ok_or("not an EasyRazer settings file")?;
+        let admitted = crate::legacy::admit(&old);
+        let migrated = {
+            let mut s = self.settings();
+            if s.legacy_asked {
+                return Err("settings were already taken over".into());
+            }
+            let mut next = s.clone();
+            let migrated = next.take_over(admitted);
+            settings::save(&next)?;
+            *s = next;
+            migrated
+        };
+        for (_, d) in self.boards.all() {
+            lock(&d).take_over();
+        }
+        self.emit(Event::LanguageChanged);
+        self.emit(Event::SettingsChanged);
+        self.emit(Event::Devices);
+        wake::wake();
+        Ok(migrated)
+    }
+
+    /// Lets a test offer what only the service offers, without the service's directory.
+    #[cfg(test)]
+    pub(crate) fn pretend_service_dir(&self, on: bool) {
+        self.service_dir.store(on, Ordering::Relaxed);
     }
 
     /// Restores the saved lighting on every keyboard once nobody sees the preview.
@@ -575,12 +649,20 @@ impl Backend {
         Ok(lock(&dev).gamepad_input())
     }
 
-    /// Updates hidshim with every pad closed and opens them again afterwards: the update
-    /// removes an open pad from under its holder.
-    pub fn update_gamepad_driver(&self) -> Result<(), String> {
+    /// Installs or removes the drivers with every pad closed and opens them again afterwards:
+    /// either removes an open pad from under its holder.
+    pub fn install_drivers(&self, replace_legacy: bool) -> Result<(), String> {
+        self.with_pads_held(|hold| gamepad::drivers::install(replace_legacy, hold))
+    }
+
+    pub fn uninstall_drivers(&self) -> Result<(), String> {
+        self.with_pads_held(|hold| gamepad::drivers::uninstall(hold))
+    }
+
+    fn with_pads_held(&self, change: impl FnOnce(&dyn Fn()) -> Result<(), String>) -> Result<(), String> {
         let pads: Vec<_> = self.boards.all().into_iter().map(|(_, d)| lock(&d).gamepad()).collect();
         let each = |f: fn(&mut gamepad::Runtime)| pads.iter().for_each(|p| f(&mut p.lock().unwrap_or_else(|e| e.into_inner())));
-        let result = gamepad::drivers::update(|| each(gamepad::Runtime::hold));
+        let result = change(&|| each(gamepad::Runtime::hold));
         each(gamepad::Runtime::resume);
         result
     }

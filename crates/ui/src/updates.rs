@@ -1,7 +1,5 @@
 //! The update check: at start and once a day while it is on, or on request from Settings.
-//! hidshim is checked with it, in development builds too: its version is not the app's.
 
-use easyrazer_api::Api;
 use std::time::{Duration, Instant};
 
 use easyrazer_backend::api::{self, Link};
@@ -49,40 +47,29 @@ fn auto(app: &App) -> bool {
 
 /// Runs from the window's logic, in the tray too.
 pub fn tick(app: &mut App) {
-    let release = updates::is_release(VERSION);
-    if !auto(app) || !(release || crate::gamepad::available()) || app.updates.checking {
+    // Development builds are not compared to releases unless asked.
+    if !auto(app) || !updates::is_release(VERSION) || app.updates.checking {
         return;
     }
     match app.updates.next.map(|t| t.saturating_duration_since(Instant::now())) {
         Some(left) if !left.is_zero() => app.jobs.wake_after(left),
-        _ => run(app, release),
+        _ => check(app),
     }
 }
 
+/// Asks for the app's latest release; the drivers come with the app.
 pub fn check(app: &mut App) {
-    run(app, true);
-}
-
-/// `release` also asks for the app's latest release; a failed hidshim check stays quiet.
-fn run(app: &mut App, release: bool) {
     if app.updates.checking {
         return;
     }
     app.updates.checking = true;
-    let pad = crate::gamepad::available();
     app.jobs.run(
-        move |b| (release.then(api::latest_release), pad.then(|| b.gamepad_driver_update())),
-        |app, (release, driver)| {
+        |_| api::latest_release(),
+        |app, release| {
             let u = &mut app.updates;
             u.checking = false;
-            let ok = release.as_ref().map_or_else(|| driver.as_ref().is_some_and(Result::is_ok), Result::is_ok);
-            u.next = Some(Instant::now() + if ok { EVERY } else { RETRY });
-            if let Some(r) = release {
-                u.outcome = Some(outcome(r, VERSION));
-            }
-            if let Some(Ok(v)) = driver {
-                app.gamepad.driver_update = v;
-            }
+            u.next = Some(Instant::now() + if release.is_ok() { EVERY } else { RETRY });
+            u.outcome = Some(outcome(release, VERSION));
         },
     );
 }

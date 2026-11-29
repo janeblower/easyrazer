@@ -16,7 +16,6 @@ use crate::dialogs::Dialog;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverOp {
     Install,
-    Update,
     Uninstall,
 }
 
@@ -34,14 +33,11 @@ pub struct GamepadState {
     pub input: Option<Input>,
     pub driver: Option<DriverStatus>,
     pub driver_op: Option<DriverOp>,
-    /// A newer patch of the installed hidshim, from the update check.
-    pub driver_update: Option<String>,
     pub install_error: Option<String>,
-    /// An install or update just ended: the next status says whether the keyboard came up.
+    /// An install just ended: the next status says whether the keyboard came up.
     verify_keyboard: bool,
     /// The keyboard stayed missing after an install; installing again would not change that.
     pub keyboard_stuck: bool,
-    pub boot_changing: bool,
     /// The control waiting for a key press, and the depth it was armed with.
     pub capture: Option<&'static str>,
     pub previous: Vec<u8>,
@@ -69,14 +65,10 @@ impl GamepadState {
         self.ready = true;
     }
 
-    /// Installed, but older than the app needs.
-    pub fn outdated(&self) -> Option<&str> {
-        self.driver.as_ref().filter(|d| !d.ready).and_then(|d| d.version.as_deref())
-    }
-
-    /// A newer patch for a driver that works as it is.
-    pub fn update(&self) -> Option<&str> {
-        self.driver_update.as_deref().filter(|_| self.driver.as_ref().is_some_and(|d| d.ready && d.version.is_some()))
+    /// The engine can change the drivers; otherwise they come with the installer. Unknown
+    /// until the first status reads as yes, so the buttons do not flash away.
+    pub fn manageable(&self) -> bool {
+        self.driver.as_ref().is_none_or(|d| d.manageable)
     }
 }
 
@@ -134,7 +126,7 @@ pub fn poll(app: &mut App) {
 }
 
 pub fn check_driver(app: &mut App) {
-    app.jobs.run(|b| b.gamepad_driver(), |app, r| match r {
+    app.jobs.run(|b| b.driver_status(), |app, r| match r {
         Ok(s) => {
             if std::mem::take(&mut app.gamepad.verify_keyboard) {
                 app.gamepad.keyboard_stuck = crate::keypath::stuck_after_change(s.keyboard, s.installed);
@@ -165,16 +157,12 @@ pub fn change_driver(app: &mut App, op: DriverOp, replace: bool) {
     app.gamepad.keyboard_stuck = false;
     app.jobs.run(
         move |b| match op {
-            DriverOp::Install => b.install_gamepad_driver(replace),
-            DriverOp::Update => b.update_gamepad_driver(),
-            DriverOp::Uninstall => b.uninstall_gamepad_driver(),
+            DriverOp::Install => b.install_drivers(replace),
+            DriverOp::Uninstall => b.uninstall_drivers(),
         },
         move |app, r| {
             match r {
-                Ok(()) => {
-                    app.gamepad.driver_update = None;
-                    app.gamepad.verify_keyboard = op != DriverOp::Uninstall;
-                }
+                Ok(()) => app.gamepad.verify_keyboard = op == DriverOp::Install,
                 Err(e) => app.gamepad.install_error = Some(e),
             }
             app.gamepad.driver_op = None;
@@ -183,23 +171,8 @@ pub fn change_driver(app: &mut App, op: DriverOp, replace: bool) {
     );
 }
 
-pub fn set_boot(app: &mut App, on: bool) {
-    if app.gamepad.boot_changing || app.gamepad.driver_op.is_some() {
-        return;
-    }
-    app.gamepad.boot_changing = true;
-    app.gamepad.install_error = None;
-    app.jobs.run(move |b| b.set_gamepad_driver_boot(on), |app, r| {
-        if let Err(e) = r {
-            app.gamepad.install_error = Some(e);
-        }
-        app.gamepad.boot_changing = false;
-        check_driver(app);
-    });
-}
-
 /// The switch takes effect at once and leaves other edits waiting for Apply. Turning the
-/// gamepad on may ask for elevation to bring the pad back, as after a reboot.
+/// gamepad on brings the pad back where Windows dropped it, as after a reboot.
 pub fn toggle(app: &mut App, enabled: bool) {
     let (Some(id), Some(profile)) = (app.keyboard.clone(), app.loaded_profile) else { return };
     let config = Config { enabled, ..app.gamepad.base.clone() };

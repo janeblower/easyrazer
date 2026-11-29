@@ -74,22 +74,22 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
 
 fn notice(app: &mut App, ui: &mut Ui, driver: bool, installed: Option<bool>) {
     let op = app.gamepad.driver_op;
-    let text = match (op, installed, app.gamepad.outdated()) {
-        (Some(DriverOp::Uninstall), _, _) => app.t("gamepad.uninstalling"),
-        (Some(DriverOp::Install), _, _) => app.t("gamepad.installing"),
-        (Some(DriverOp::Update), _, _) => app.t("gamepad.updating"),
-        (None, None, _) => app.t("gamepad.checkingDriver"),
-        (None, _, Some(v)) => app.tf("gamepad.driverOutdated", &[("version", v)]),
-        (None, Some(true), None) => app.t("gamepad.driverRequired"),
-        (None, Some(false), None) => app.t("gamepad.driverMissing"),
+    let manageable = app.gamepad.manageable();
+    let text = match (op, installed) {
+        (Some(DriverOp::Uninstall), _) => app.t("gamepad.uninstalling"),
+        (Some(DriverOp::Install), _) => app.t("gamepad.installing"),
+        (None, None) => app.t("gamepad.checkingDriver"),
+        (None, Some(true)) => app.t("gamepad.driverRequired"),
+        (None, Some(false)) if manageable => app.t("gamepad.driverMissing"),
+        (None, Some(false)) => app.t("gamepad.viaInstaller"),
     };
     egui::Frame::new().fill(theme::WARN_BG).corner_radius(theme::RADIUS).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("!").strong().color(theme::WARN));
             ui.label(RichText::new(text).color(theme::WARN));
-            if installed == Some(false) || op == Some(DriverOp::Install) {
-                let label = app.t(if app.gamepad.outdated().is_some() { "gamepad.update" } else { "gamepad.install" });
+            if (installed == Some(false) && manageable) || op == Some(DriverOp::Install) {
+                let label = app.t("gamepad.install");
                 let b = egui::Button::image_and_text(icons::image(Icon::shield, 16.0, theme::INK), RichText::new(label).color(theme::INK).strong()).fill(theme::ACCENT);
                 if ui.add_enabled(op.is_none(), b).clicked() {
                     install(app);

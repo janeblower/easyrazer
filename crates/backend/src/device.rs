@@ -202,6 +202,25 @@ impl Device {
         self.id = Some(id.to_string());
     }
 
+    /// The settings were replaced by older ones: takes this keyboard's data from them, claiming
+    /// it again, reads its slots anew and runs the mode they ask for.
+    pub fn take_over(&mut self) {
+        let Some(id) = self.id.clone() else { return };
+        let pid = self.data.pid;
+        settings::lock(&self.shared).claim(&id, pid);
+        self.checkout(&id);
+        self.backed_up.clear();
+        self.synced = false;
+        self.ram = None;
+        if let Err(e) = self.save() {
+            self.restore_error = Some(e);
+        }
+        if self.control.is_some() && !self.synapse {
+            self.reload();
+            self.sync_engine();
+        }
+    }
+
     /// Forgets which keyboard this is, so a command already holding it cannot save the old data back.
     pub fn release(&mut self) {
         self.id = None;

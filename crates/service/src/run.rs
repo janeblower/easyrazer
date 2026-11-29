@@ -96,6 +96,32 @@ fn start_backend(
     Backend::new().map_err(io::Error::other)
 }
 
+/// How long the engine waits for the drivers to come back before it starts without them.
+const RESTORE_WAIT: Duration = Duration::from_secs(30);
+
+/// Brings back the pads Windows dropped on restart and the keyboard's devnodes, then starts
+/// the engine, which opens them; all off the thread that answers the SCM, so a restore that
+/// hangs never holds up a stop.
+fn restore_then_start(backend: Arc<Backend>) {
+    use easyrazer_backend::gamepad::drivers;
+    std::thread::spawn(move || {
+        if drivers::manageable() {
+            let (done, wait) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = done.send(drivers::restore());
+            });
+            match wait.recv_timeout(RESTORE_WAIT) {
+                Ok(Ok(())) => info!("drivers restored"),
+                Ok(Err(e)) => error!("cannot restore the drivers: {e}"),
+                Err(_) => error!("restoring the drivers takes too long; starting without them"),
+            }
+        } else {
+            info!("drivers are not built in or not ours to restore here");
+        }
+        backend.start(false);
+    });
+}
+
 /// The name is held by someone else: an earlier instance still closing, or a squatter.
 fn name_taken(e: &io::Error) -> bool {
     [ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY]
@@ -158,7 +184,7 @@ fn serve(
     let pump = Pump::start(events, Arc::downgrade(&server), live.clone()).inspect_err(|e| {
         error!("cannot start the event hub: {e}");
     })?;
-    backend.start(false);
+    restore_then_start(backend.clone());
     info!("serving {PIPE_NAME}");
     for control in controls {
         match control {

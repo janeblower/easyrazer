@@ -8,28 +8,24 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyboardDriver {
     Ready,
-    /// Not there, though an installed hidshim of this version would have it.
+    /// Not there; installing the drivers again brings it.
     Missing,
-    /// The installed hidshim predates the keyboard; updating brings it.
-    Outdated,
-    /// hidshim was installed by hand: there is no program to reinstall it with.
-    Manual,
     /// This build does not type through it.
     Unavailable,
 }
 
-/// What the window shows about the hidshim driver.
+/// What the window shows about the hidshim drivers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DriverStatus {
     pub installed: bool,
+    /// The pad's driver runs.
     pub ready: bool,
-    /// The installed hidshim's version, when it was installed as a program.
-    pub version: Option<String>,
     /// HIDMaestro driver packages are still installed.
     pub legacy: bool,
-    /// Whether hidshim brings its pads back on boot; none when the installed one cannot.
-    pub boot: Option<bool>,
     pub keyboard: KeyboardDriver,
+    /// The engine installs and removes the drivers itself: the service, with them built in.
+    /// Otherwise they come with the EasyRazer installer.
+    pub manageable: bool,
 }
 
 #[rustfmt::skip]

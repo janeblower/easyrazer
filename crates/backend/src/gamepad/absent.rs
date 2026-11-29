@@ -8,37 +8,25 @@ pub mod drivers {
     pub use super::super::DriverStatus as Status;
     use super::MISSING;
 
-    pub fn pinned() -> String {
-        String::new()
+    pub fn manageable() -> bool {
+        false
     }
 
     pub fn status() -> Result<Status, String> {
         Err(MISSING.into())
     }
 
-    pub fn install(_replace: bool) -> Result<(), String> {
+    pub fn install(_replace: bool, _release: impl FnOnce()) -> Result<(), String> {
         Err(MISSING.into())
     }
 
-    pub fn set_boot(_on: bool) -> Result<(), String> {
+    pub fn uninstall(_release: impl FnOnce()) -> Result<(), String> {
         Err(MISSING.into())
     }
 
-    pub fn uninstall() -> Result<(), String> {
+    pub fn restore() -> Result<(), String> {
         Err(MISSING.into())
     }
-
-    pub fn update(_release: impl FnOnce()) -> Result<(), String> {
-        Err(MISSING.into())
-    }
-
-    pub fn available_update() -> Result<Option<String>, String> {
-        Err(MISSING.into())
-    }
-}
-
-pub fn driver_helper(_action: &str, _args: &[String]) -> Result<(), String> {
-    Err(MISSING.into())
 }
 
 /// Keeps the profile's layout for the window; never opens a pad.
