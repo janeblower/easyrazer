@@ -57,8 +57,7 @@ fn launcher(hidden: bool) -> eframe::Result {
         if service::console() {
             return window();
         }
-        startup_failed(i18n::system_language(&easyrazer_backend::sys::user_locale()), "the EasyRazer service is not installed: run the installer");
-        std::process::exit(1);
+        not_installed();
     }
     if let Err(e) = launch::ask_service(hidden) {
         // A start with Windows goes quietly: nobody clicked anything to be told about.
@@ -73,6 +72,9 @@ fn launcher(hidden: bool) -> eframe::Result {
 }
 
 fn window() -> eframe::Result {
+    if !easyrazer_api::service_installed() && !service::console() {
+        not_installed();
+    }
     let (service, events) = match service::connect() {
         Ok(connected) => connected,
         Err(e) => {
@@ -120,6 +122,14 @@ fn window() -> eframe::Result {
         }
         Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+fn not_installed() -> ! {
+    use rfd::{MessageButtons, MessageDialog, MessageLevel};
+    let lang = i18n::system_language(&easyrazer_backend::sys::user_locale());
+    let text = i18n::t(lang, "startup.notInstalled");
+    MessageDialog::new().set_level(MessageLevel::Error).set_title("EasyRazer").set_description(text).set_buttons(MessageButtons::Ok).show();
+    std::process::exit(1)
 }
 
 /// Built without a console, the exe would otherwise end without a word.

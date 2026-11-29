@@ -1,7 +1,7 @@
 //! What requests take and answer: keyboards, profiles, macros, lighting and settings as the
 //! window sees them.
 
-use crate::settings::{CloseAction, DevPanel, DevTraffic, DevWindow, Macro, Rapid, SnapTap};
+use crate::settings::{DevPanel, DevTraffic, DevWindow, Macro, Rapid, SnapTap};
 use razer_core::analog::Analog;
 use razer_core::binding::Action;
 use razer_core::lighting::{EffectInfo, Look, Rgb};
@@ -190,10 +190,8 @@ pub struct WriteResult {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
-    pub close_action: CloseAction,
     pub watch_synapse: bool,
     pub confirm_write: bool,
-    pub autostart_offered: bool,
     pub check_updates: bool,
     pub language: Option<String>,
     pub dev_mode: bool,

@@ -6,7 +6,7 @@ use crate::dto::{
     WindowOpened, WriteResult,
 };
 use crate::gamepad::{Config, DriverStatus, Input};
-use crate::settings::{CloseAction, DevPanel, DevTraffic, DevWindow};
+use crate::settings::{DevPanel, DevTraffic, DevWindow};
 use razer_core::binding::Action;
 use razer_core::lighting::Look;
 use razer_core::logged::Entry;
@@ -78,9 +78,6 @@ api! {
 
     high fn app_settings() -> AppSettings;
     high fn set_confirm_write(on: bool) -> ();
-    /// The first-run autostart question has been answered.
-    high fn autostart_offered() -> ();
-    high fn set_close_action(action: CloseAction) -> ();
     high fn set_check_updates(on: bool) -> ();
     high fn set_watch_synapse(on: bool) -> ();
     high fn set_wheel_volume(on: bool) -> ();
@@ -292,10 +289,6 @@ mod tests {
             key_path {},
             app_settings {},
             set_confirm_write { on: false },
-            autostart_offered {},
-            set_close_action {
-                action: CloseAction::Tray,
-            },
             set_check_updates { on: true },
             set_watch_synapse { on: true },
             set_wheel_volume { on: false },

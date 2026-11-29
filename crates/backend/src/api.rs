@@ -24,7 +24,7 @@ pub use easyrazer_api::layout::{KeyView, dev_commands, layout, lighting_layout};
 use crate::boards::{self, Boards, DevicesView, Hooks};
 use crate::device::{self, Device, HypershiftEdits, LightingState, MacroState, ProfilesView, Status, Written, mm};
 use crate::engine::{self, Sink};
-use crate::settings::{self, CloseAction, DevPanel, DevTraffic, DevWindow, Settings, Shared};
+use crate::settings::{self, DevPanel, DevTraffic, DevWindow, Settings, Shared};
 use crate::{dev, focus, gamepad, i18n, wake, wheel};
 
 pub struct Backend {
@@ -442,10 +442,8 @@ impl Backend {
     pub fn app_settings(&self) -> AppSettings {
         let s = self.settings().clone();
         AppSettings {
-            close_action: s.close_action,
             watch_synapse: s.watch_synapse,
             confirm_write: s.confirm_write,
-            autostart_offered: s.autostart_offered,
             check_updates: s.check_updates,
             language: s.language,
             dev_mode: s.dev_mode,
@@ -458,19 +456,6 @@ impl Backend {
             dev_traffic: s.dev_traffic,
             gamepad: gamepad::AVAILABLE,
         }
-    }
-
-    /// The first-run autostart question has been answered; the window writes the answer itself.
-    pub fn autostart_offered(&self) -> Result<(), String> {
-        self.update_settings(|s| s.autostart_offered = true)
-    }
-
-    pub fn set_close_action(&self, action: CloseAction) -> Result<(), String> {
-        self.update_settings(|s| s.close_action = action)
-    }
-
-    pub fn close_action(&self) -> CloseAction {
-        self.settings().close_action
     }
 
     pub fn set_check_updates(&self, on: bool) -> Result<(), String> {

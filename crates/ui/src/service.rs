@@ -37,7 +37,7 @@ impl Service {
 
 /// Connects to the installed service, waiting for it up to 5 s.
 pub fn connect() -> Result<(Service, Events), String> {
-    let trust = trust().ok_or_else(|| "the EasyRazer service is not installed: run the installer".to_string())?;
+    let trust = trust().ok_or_else(|| "no EasyRazer service".to_string())?;
     let options = Options { name: PIPE_NAME.into(), role: Role::Window, version: VERSION.into(), trust };
     let (client, notices) = Client::connect(options).map_err(|e| format!("{}: {e}", easyrazer_api::UNAVAILABLE))?;
     Ok((Service(client), Events(notices)))

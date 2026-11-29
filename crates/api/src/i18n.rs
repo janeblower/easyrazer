@@ -103,8 +103,8 @@ mod tests {
     #[test]
     fn fills_placeholders() {
         assert_eq!(
-            tf("en", "backend.autostart", &[("error", "denied")]),
-            "Autostart: denied"
+            tf("en", "startup.failed", &[("error", "denied")]),
+            "EasyRazer could not open its window: denied"
         );
     }
 
