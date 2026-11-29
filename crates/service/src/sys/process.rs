@@ -7,21 +7,25 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use windows_sys::Win32::Foundation::{HANDLE, LocalFree, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{FILETIME, HANDLE, LocalFree, WAIT_TIMEOUT};
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::{
-    DuplicateTokenEx, GetTokenInformation, SID_AND_ATTRIBUTES, SecurityImpersonation,
+    DuplicateTokenEx, GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount,
+    GetTokenInformation, SID_AND_ATTRIBUTES, SecurityImpersonation,
     SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
     TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel,
     TokenPrimary, TokenUser,
 };
+use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFO_EXW, WTSEnumerateProcessesExW, WTSFreeMemoryExW,
-    WTSQueryUserToken, WTSTypeProcessInfoLevel1,
+    WTSEnumerateSessionsW, WTSFreeMemory, WTSQueryUserToken, WTSTypeProcessInfoLevel1,
+    WTS_SESSION_INFOW,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, OpenProcess,
+    CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetProcessTimes,
+    OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE,
     PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW, STARTUPINFOW, WaitForSingleObject,
 };
@@ -101,19 +105,21 @@ pub fn primary_at(token: &OwnedHandle, rid: u32) -> io::Result<OwnedHandle> {
     let mut sid = ptr::null_mut();
     // SAFETY: the string is NUL-terminated; the SID is freed below with LocalFree.
     check(unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut sid) })?;
+    // SAFETY: the SID was just made valid.
+    let sid_length = unsafe { GetLengthSid(sid) };
     let label = TOKEN_MANDATORY_LABEL {
         Label: SID_AND_ATTRIBUTES {
             Sid: sid,
             Attributes: SE_GROUP_INTEGRITY,
         },
     };
-    // SAFETY: `label` points at a live SID for the duration of the call.
+    // SAFETY: `label` points at a live SID for the duration of the call; the length counts it.
     let set = check(unsafe {
         SetTokenInformation(
             copy.as_raw_handle(),
             TokenIntegrityLevel,
             (&raw const label).cast(),
-            size_of::<TOKEN_MANDATORY_LABEL>() as u32,
+            size_of::<TOKEN_MANDATORY_LABEL>() as u32 + sid_length,
         )
     });
     // SAFETY: the SID came from ConvertStringSidToSidW and is freed once.
@@ -155,10 +161,92 @@ pub struct Child {
 }
 
 impl Child {
+    /// A window started before this service did, as found among its session's processes.
+    pub fn adopt(pid: u32) -> io::Result<Self> {
+        // SAFETY: opens for waiting and querying only; the handle is owned below.
+        let process =
+            unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            process: owned(process),
+            pid,
+        })
+    }
+
     pub fn alive(&self) -> bool {
         // SAFETY: the handle is open; a zero wait only polls.
         unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) == WAIT_TIMEOUT }
     }
+
+    /// How long ago the process ended; `None` while it runs or when Windows does not say.
+    pub fn ended_ago(&self) -> Option<std::time::Duration> {
+        if self.alive() {
+            return None;
+        }
+        let mut times = [FILETIME::default(); 4];
+        let [created, exited, kernel, user] = &mut times;
+        // SAFETY: the handle is open and every output is a live local.
+        check(unsafe {
+            GetProcessTimes(self.process.as_raw_handle(), created, exited, kernel, user)
+        })
+        .ok()?;
+        let mut now = FILETIME::default();
+        // SAFETY: `now` is a live local.
+        unsafe { GetSystemTimeAsFileTime(&mut now) };
+        let ticks = |t: &FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        let ago = ticks(&now).saturating_sub(ticks(&times[1]));
+        Some(std::time::Duration::from_nanos(ago.saturating_mul(100)))
+    }
+}
+
+/// The integrity RID of process `pid`'s token.
+pub fn process_integrity(pid: u32) -> io::Result<u32> {
+    // SAFETY: opens for querying only; the handle is owned below.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let process = owned(process);
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: the process handle is open; `token` receives a handle we then own.
+    check(unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) })?;
+    let token = owned(token);
+    let mut buffer = [0u64; 16];
+    let mut size = 0;
+    // SAFETY: the buffer is writable for the size passed.
+    check(unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenIntegrityLevel,
+            buffer.as_mut_ptr().cast(),
+            size_of_val(&buffer) as u32,
+            &mut size,
+        )
+    })?;
+    // SAFETY: the call filled the buffer with a TOKEN_MANDATORY_LABEL whose SID points inside
+    // it; an integrity SID has one sub-authority, the RID.
+    Ok(unsafe {
+        let sid = (*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        let count = *GetSidSubAuthorityCount(sid);
+        *GetSidSubAuthority(sid, u32::from(count.saturating_sub(1)))
+    })
+}
+
+/// Every session on this machine.
+pub fn sessions() -> io::Result<Vec<u32>> {
+    let mut list = ptr::null_mut();
+    let mut count = 0;
+    // SAFETY: the outputs are live locals; the list is freed below with WTSFreeMemory.
+    check(unsafe { WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut list, &mut count) })?;
+    let ids = (0..count as usize)
+        // SAFETY: the list holds `count` WTS_SESSION_INFOW.
+        .map(|i| unsafe { (*list.cast::<WTS_SESSION_INFOW>().add(i)).SessionId })
+        .collect();
+    // SAFETY: the list came from WTSEnumerateSessionsW and is freed once.
+    unsafe { WTSFreeMemory(list.cast()) };
+    Ok(ids)
 }
 
 /// Starts `exe` with `command_line` as `token`'s user on its interactive desktop. Nothing of

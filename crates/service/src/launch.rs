@@ -11,6 +11,7 @@ use crate::sys::{self, Child};
 use easyrazer_api::dto::WindowOpened;
 use easyrazer_api::{Event, Level, Peer, Role, Server};
 use std::collections::HashMap;
+use std::os::windows::io::OwnedHandle;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -21,7 +22,7 @@ const HIGH: u32 = 0x3000;
 /// The window program, next to the service's in the installation directory.
 const WINDOW_EXE: &str = "easyrazer.exe";
 
-/// A window that dies at once must not be started again and again.
+/// A window that dies at once is not started again and again.
 const SPAWN_EVERY: Duration = Duration::from_secs(1);
 
 /// What the window takes from its user's environment: where the user's files are and who the
@@ -56,26 +57,132 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-struct Window {
+/// One client may ask for a window no more often than this.
+const ASK_EVERY: Duration = Duration::from_secs(2);
+
+/// A window the user closed stays closed this long against requests other than the launcher's.
+const CLOSED_HOLDS: Duration = Duration::from_secs(10);
+
+/// What the service knows of one session's window.
+#[derive(Default)]
+struct Slot {
     child: Option<Child>,
-    started: Instant,
+    /// Another request is starting the window right now.
+    spawning: bool,
+    started: Option<Instant>,
+    /// When each client last asked.
+    asked: HashMap<u32, Instant>,
+}
+
+/// A request as `decide` sees it.
+#[derive(Clone, Copy, Debug)]
+struct Ask {
+    hidden: bool,
+    /// The launcher of a shortcut click, which may always reopen a closed window.
+    launcher: bool,
+    /// When this client asked before.
+    last: Option<Instant>,
+}
+
+/// The session's window as `decide` sees it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Seen {
+    alive: Option<u32>,
+    /// How long ago the window ended.
+    closed_ago: Option<Duration>,
+    spawning: bool,
+    started: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    /// The window is open: bring it forward, or leave it where it is for a hidden start.
+    Open {
+        pid: u32,
+        activate: bool,
+    },
+    Spawn,
+    Refuse(&'static str),
+}
+
+fn decide(seen: Seen, ask: Ask, now: Instant) -> Decision {
+    if ask
+        .last
+        .is_some_and(|at| now.duration_since(at) < ASK_EVERY)
+    {
+        return Decision::Refuse("asked too often");
+    }
+    if let Some(pid) = seen.alive {
+        return Decision::Open {
+            pid,
+            activate: !ask.hidden,
+        };
+    }
+    if seen.spawning {
+        return Decision::Refuse("the window is starting");
+    }
+    if seen
+        .started
+        .is_some_and(|at| now.duration_since(at) < SPAWN_EVERY)
+    {
+        return Decision::Refuse("the window was just started; try again");
+    }
+    let interactive = ask.launcher && !ask.hidden;
+    if !interactive && seen.closed_ago.is_some_and(|ago| ago < CLOSED_HOLDS) {
+        return Decision::Refuse("the window was just closed");
+    }
+    Decision::Spawn
 }
 
 /// The windows the service started, one per session.
 pub struct Launcher {
-    exe: PathBuf,
-    windows: Mutex<HashMap<u32, Window>>,
+    /// `None` when the installation directory is not protected: no window is started then.
+    exe: Option<PathBuf>,
+    windows: Mutex<HashMap<u32, Slot>>,
     server: OnceLock<Weak<Server>>,
 }
 
 impl Launcher {
     /// The window program is the one next to `service_exe`, which only administrators can
-    /// replace.
+    /// replace; that is checked here, and windows already running are taken over.
     pub fn new(service_exe: &Path) -> Self {
-        Self {
-            exe: window_exe(service_exe),
+        let exe = window_exe(service_exe);
+        let exe = match crate::scm::check_location(&exe) {
+            Ok(_) => Some(exe),
+            Err(e) => {
+                error!("no windows will be opened: {e}");
+                None
+            }
+        };
+        let launcher = Self {
+            exe,
             windows: Mutex::default(),
             server: OnceLock::new(),
+        };
+        launcher.adopt_running();
+        launcher
+    }
+
+    /// Windows of an earlier run of the service: one per session is kept track of again.
+    fn adopt_running(&self) {
+        let Some(exe) = &self.exe else { return };
+        let Ok(sessions) = sys::sessions() else {
+            return;
+        };
+        let mut windows = lock(&self.windows);
+        for session in sessions.into_iter().filter(|&s| s != 0) {
+            let Ok(processes) = sys::session_processes(session) else {
+                continue;
+            };
+            let found = processes.iter().find(|p| {
+                p.name.eq_ignore_ascii_case(WINDOW_EXE)
+                    && sys::process_path(p.pid).is_ok_and(|path| same_file(&path, exe))
+                    && sys::process_integrity(p.pid).is_ok_and(|rid| rid >= HIGH)
+            });
+            if let Some(child) = found.and_then(|p| Child::adopt(p.pid).ok()) {
+                info!("found the window of session {session} (pid {})", child.pid);
+                windows.entry(session).or_default().child = Some(child);
+            }
         }
     }
 
@@ -90,66 +197,54 @@ impl Launcher {
     }
 
     pub fn open_window(&self, peer: &Peer, hidden: bool) -> Result<WindowOpened, String> {
+        let exe = self
+            .exe
+            .as_ref()
+            .ok_or("the installation directory is not protected")?;
         let session = peer.session;
         let token =
             sys::user_token(session).map_err(|e| format!("no user in session {session}: {e}"))?;
         let user = sys::token_user(&token).map_err(|e| e.to_string())?;
         allowed(peer, &user)?;
-        let mut windows = lock(&self.windows);
         let now = Instant::now();
-        let window = windows.get(&session);
-        if let Some(pid) = window
-            .and_then(|w| w.child.as_ref())
-            .filter(|c| c.alive())
-            .map(|c| c.pid)
-        {
-            if !hidden {
-                self.activate(session, pid);
+        // Only the decision and its mark hold the lock; starting the window does not.
+        let decision = {
+            let mut windows = lock(&self.windows);
+            windows.retain(|_, slot| slot.prune(now));
+            let slot = windows.entry(session).or_default();
+            let ask = Ask {
+                hidden,
+                launcher: peer.role == Role::Launcher,
+                last: slot.asked.get(&peer.pid).copied(),
+            };
+            let decision = decide(slot.seen(), ask, now);
+            slot.asked.insert(peer.pid, now);
+            if decision == Decision::Spawn {
+                slot.spawning = true;
+                slot.started = Some(now);
             }
-            return Ok(WindowOpened { pid });
+            decision
+        };
+        match decision {
+            Decision::Refuse(why) => Err(why.into()),
+            Decision::Open { pid, activate } => {
+                if activate {
+                    self.activate(session, pid);
+                }
+                Ok(WindowOpened { pid })
+            }
+            Decision::Spawn => {
+                let spawned = spawn(exe, &token, hidden);
+                let mut windows = lock(&self.windows);
+                let slot = windows.entry(session).or_default();
+                slot.spawning = false;
+                let child = spawned?;
+                let pid = child.pid;
+                info!("opened the window in session {session} (pid {pid})");
+                slot.child = Some(child);
+                Ok(WindowOpened { pid })
+            }
         }
-        if window.is_some_and(|w| now.duration_since(w.started) < SPAWN_EVERY) {
-            return Err("the window was just started; try again".into());
-        }
-        windows.insert(
-            session,
-            Window {
-                child: None,
-                started: now,
-            },
-        );
-        let child = self.spawn(&token, hidden)?;
-        let pid = child.pid;
-        info!("opened the window in session {session} (pid {pid})");
-        windows.insert(
-            session,
-            Window {
-                child: Some(child),
-                started: now,
-            },
-        );
-        Ok(WindowOpened { pid })
-    }
-
-    fn spawn(
-        &self,
-        user: &std::os::windows::io::OwnedHandle,
-        hidden: bool,
-    ) -> Result<Child, String> {
-        let token =
-            sys::primary_at(user, HIGH).map_err(|e| format!("cannot raise the token: {e}"))?;
-        let user_vars = sys::user_environment(user).map_err(|e| format!("no environment: {e}"))?;
-        let machine: Vec<_> = std::env::vars().collect();
-        let block = block(&environment(&user_vars, &machine));
-        let dir = self.exe.parent().unwrap_or(Path::new("."));
-        sys::spawn_as(
-            &token,
-            &self.exe,
-            &command_line(&self.exe, hidden),
-            &block,
-            dir,
-        )
-        .map_err(|e| format!("cannot start {}: {e}", self.exe.display()))
     }
 
     fn activate(&self, session: u32, pid: u32) {
@@ -157,6 +252,58 @@ impl Launcher {
             server.deliver(|peer, _| ours(peer, session, pid).then_some(Event::Activate));
         }
     }
+}
+
+impl Slot {
+    fn seen(&self) -> Seen {
+        Seen {
+            alive: self.child.as_ref().filter(|c| c.alive()).map(|c| c.pid),
+            closed_ago: self.child.as_ref().and_then(Child::ended_ago),
+            spawning: self.spawning,
+            started: self.started,
+        }
+    }
+
+    /// Drops what no longer tells anything: clients free to ask again, a window ended long
+    /// ago. Returns whether the slot is still worth keeping.
+    fn prune(&mut self, now: Instant) -> bool {
+        self.asked
+            .retain(|_, at| now.duration_since(*at) < ASK_EVERY);
+        let ended_long_ago = self
+            .child
+            .as_ref()
+            .and_then(Child::ended_ago)
+            .is_some_and(|ago| ago >= CLOSED_HOLDS);
+        if ended_long_ago {
+            self.child = None;
+        }
+        self.child.is_some()
+            || self.spawning
+            || !self.asked.is_empty()
+            || self
+                .started
+                .is_some_and(|at| now.duration_since(at) < SPAWN_EVERY)
+    }
+}
+
+fn spawn(exe: &Path, user: &OwnedHandle, hidden: bool) -> Result<Child, String> {
+    let token = sys::primary_at(user, HIGH).map_err(|e| format!("cannot raise the token: {e}"))?;
+    let user_vars = sys::user_environment(user).map_err(|e| format!("no environment: {e}"))?;
+    let machine: Vec<_> = std::env::vars_os()
+        .map(|(n, v)| {
+            let lossy = |s: std::ffi::OsString| s.to_string_lossy().into_owned();
+            (lossy(n), lossy(v))
+        })
+        .collect();
+    let block = block(&environment(&user_vars, &machine));
+    let dir = exe.parent().unwrap_or(Path::new("."));
+    sys::spawn_as(&token, exe, &command_line(exe, hidden), &block, dir)
+        .map_err(|e| format!("cannot start {}: {e}", exe.display()))
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
 /// Only the window this service started for the session hears `Activate`.
@@ -273,6 +420,102 @@ mod tests {
             "SYSTEM in the session"
         );
         assert!(allowed(&peer("S-1-5-18", 0), "S-1-5-18").is_err());
+    }
+
+    fn ask(hidden: bool, launcher: bool, last: Option<Instant>) -> Ask {
+        Ask {
+            hidden,
+            launcher,
+            last,
+        }
+    }
+
+    fn refused(decision: Decision) -> bool {
+        matches!(decision, Decision::Refuse(_))
+    }
+
+    #[test]
+    fn an_open_window_is_brought_forward_unless_hidden() {
+        let now = Instant::now();
+        let seen = Seen {
+            alive: Some(42),
+            ..Seen::default()
+        };
+        let open = |activate| Decision::Open { pid: 42, activate };
+        assert_eq!(decide(seen, ask(false, true, None), now), open(true));
+        assert_eq!(decide(seen, ask(true, true, None), now), open(false));
+        assert_eq!(
+            decide(Seen::default(), ask(false, true, None), now),
+            Decision::Spawn
+        );
+    }
+
+    #[test]
+    fn one_client_asks_at_most_every_two_seconds() {
+        let now = Instant::now();
+        let seen = Seen {
+            alive: Some(42),
+            ..Seen::default()
+        };
+        let just = Some(now - Duration::from_millis(500));
+        assert!(refused(decide(seen, ask(false, true, just), now)));
+        let before = Some(now - Duration::from_secs(3));
+        assert!(!refused(decide(seen, ask(false, true, before), now)));
+    }
+
+    #[test]
+    fn a_window_being_started_is_not_started_twice() {
+        let now = Instant::now();
+        let starting = Seen {
+            spawning: true,
+            started: Some(now),
+            ..Seen::default()
+        };
+        assert!(refused(decide(starting, ask(false, true, None), now)));
+        let crashed = Seen {
+            closed_ago: Some(Duration::from_millis(100)),
+            started: Some(now - Duration::from_millis(300)),
+            ..Seen::default()
+        };
+        assert!(refused(decide(crashed, ask(false, true, None), now)));
+        let later = now + Duration::from_secs(2);
+        assert_eq!(
+            decide(crashed, ask(false, true, None), later),
+            Decision::Spawn
+        );
+    }
+
+    #[test]
+    fn a_closed_window_reopens_soon_only_for_the_launcher() {
+        let now = Instant::now();
+        let closed = Seen {
+            closed_ago: Some(Duration::from_secs(3)),
+            started: Some(now - Duration::from_secs(60)),
+            ..Seen::default()
+        };
+        assert_eq!(decide(closed, ask(false, true, None), now), Decision::Spawn);
+        assert!(refused(decide(closed, ask(true, true, None), now)));
+        assert!(refused(decide(closed, ask(false, false, None), now)));
+        let long_ago = Seen {
+            closed_ago: Some(Duration::from_secs(11)),
+            ..closed
+        };
+        assert_eq!(
+            decide(long_ago, ask(true, false, None), now),
+            Decision::Spawn
+        );
+    }
+
+    #[test]
+    fn a_slot_is_kept_while_it_still_tells_something() {
+        let now = Instant::now();
+        let mut slot = Slot::default();
+        assert!(!slot.prune(now));
+        slot.asked.insert(7, now);
+        assert!(slot.prune(now));
+        assert!(!slot.prune(now + Duration::from_secs(3)));
+        slot.spawning = true;
+        assert!(slot.prune(now));
     }
 
     #[test]
