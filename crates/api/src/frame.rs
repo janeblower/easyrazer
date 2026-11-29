@@ -10,17 +10,29 @@ pub const CLIENT_LIMIT: usize = 1 << 20;
 pub const SERVER_LIMIT: usize = 32 << 20;
 
 pub fn write<W: Write, T: Serialize>(out: &mut W, msg: &T, limit: usize) -> io::Result<()> {
-    let mut bytes = vec![0; 4];
-    serde_json::to_writer(&mut bytes, msg)?;
+    write_with(out, msg, limit, &mut Vec::new())
+}
+
+/// `write`, building the frame in `bytes`, which a writer can keep between frames.
+pub fn write_with<W: Write, T: Serialize>(
+    out: &mut W,
+    msg: &T,
+    limit: usize,
+    bytes: &mut Vec<u8>,
+) -> io::Result<()> {
+    bytes.clear();
+    bytes.extend_from_slice(&[0; 4]);
+    serde_json::to_writer(&mut *bytes, msg)?;
     let length = bytes.len() - 4;
     if length > limit {
+        bytes.clear();
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "frame too large",
         ));
     }
     bytes[..4].copy_from_slice(&(length as u32).to_le_bytes());
-    out.write_all(&bytes)?;
+    out.write_all(bytes)?;
     out.flush()
 }
 

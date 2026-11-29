@@ -1,30 +1,77 @@
 //! Server and client in one process, over uniquely named pipes.
 
 use crate::frame::{self, CLIENT_LIMIT, SERVER_LIMIT};
-use crate::pipe::Pipe;
-use crate::pipe::testing::as_level;
+use crate::pipe::testing::{
+    as_level, copy_at, impersonating, logon, lower_process, open_dynamic, standard_copy,
+};
+use crate::pipe::{self, Event, PIPE_SDDL, Pipe};
 use crate::{
-    ACCESS_DENIED, Api, Client, ClientMsg, Handler, Level, Notice, Options, PROTO, Peer, Role,
-    Server, ServerMsg, Trust, UNAVAILABLE,
+    ACCESS_DENIED, Api, BUSY, Client, ClientMsg, Handler, INTERNAL, Level, Notice, Notices,
+    Options, PROTO, Peer, Role, Server, ServerMsg, Trust, UNAVAILABLE,
 };
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(10);
 
+#[derive(Default, Clone, Copy)]
+enum Mode {
+    #[default]
+    Plain,
+    /// Every ping waits for the gate.
+    Gated,
+    /// The first ping waits for the gate; replies say which call they answer.
+    FirstWaits,
+    /// The first 20 pings panic.
+    Panics,
+}
+
 #[derive(Default)]
 struct Test {
-    gate: Mutex<Option<Receiver<()>>>,
+    mode: Mode,
+    open: Mutex<bool>,
+    opened: Condvar,
+    count: AtomicU32,
+}
+
+impl Test {
+    fn new(mode: Mode) -> Arc<Self> {
+        Arc::new(Self {
+            mode,
+            ..Self::default()
+        })
+    }
+
+    fn wait(&self) {
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.opened.wait(open).unwrap();
+        }
+    }
+
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
 }
 
 impl Handler for Test {
     fn ping(&self, _: &Peer) -> Result<String, String> {
-        let gate = self.gate.lock().unwrap().take();
-        if let Some(gate) = gate {
-            let _ = gate.recv();
+        let n = self.count.fetch_add(1, Ordering::SeqCst) + 1;
+        match self.mode {
+            Mode::Plain => {}
+            Mode::Gated => self.wait(),
+            Mode::FirstWaits => {
+                if n == 1 {
+                    self.wait();
+                }
+                return Ok(format!("pong{n}"));
+            }
+            Mode::Panics if n <= 20 => panic!("handler failure {n}"),
+            Mode::Panics => {}
         }
         Ok("pong".into())
     }
@@ -50,11 +97,15 @@ fn options(name: &str) -> Options {
 }
 
 fn start(name: &str) -> Server {
-    Server::start(name, "test", Arc::new(Test::default())).unwrap()
+    Server::start(name, "test", Test::new(Mode::Plain)).unwrap()
 }
 
-fn next(notices: &Receiver<Notice>) -> Notice {
+fn next(notices: &Notices) -> Notice {
     notices.recv_timeout(WAIT).expect("no notice")
+}
+
+fn elevated() -> bool {
+    pipe::process_token(std::process::id()).unwrap().rid >= 0x3000
 }
 
 #[test]
@@ -70,6 +121,10 @@ fn ping_crosses_the_pipe() {
 fn medium_client_is_denied_high_requests() {
     let name = name();
     let _server = start(&name);
+    if elevated() {
+        // A High process impersonating Medium does not match its own token and is refused.
+        return;
+    }
     let (client, _) = as_level(0x2000, || Client::connect(options(&name))).unwrap();
     assert_eq!(client.level(), Some(Level::Medium));
     assert_eq!(client.ping().unwrap(), "pong");
@@ -96,6 +151,65 @@ fn high_client_may_make_high_requests() {
     assert_eq!(client.echo_high("x".into()).unwrap(), "x");
 }
 
+/// The attack on grading by the impersonation token alone: open the pipe as itself with
+/// dynamic tracking, then write `Hello` while impersonating another token, which the
+/// server then reads. Run by hand against the service (`POC_PIPE`), impersonating another
+/// account (`POC_USER`, `POC_PASS`) after lowering the process to `POC_RID`; `POC_PLAIN`
+/// writes without impersonating. Not run in-process: the only token a standard user can
+/// impersonate and still write with is one no higher than its process, and lower ones
+/// fail grading anyway; a thread impersonating a higher one gets error 1346 on write.
+#[test]
+#[ignore = "needs a second account; run in the Sandbox"]
+fn poc_child() {
+    let Ok(name) = std::env::var("POC_PIPE") else {
+        return;
+    };
+    let mut raw = Raw(Arc::new(open_dynamic(&name)));
+    let token = match std::env::var("POC_USER") {
+        Ok(user) => logon(&user, &std::env::var("POC_PASS").unwrap_or_default()),
+        Err(_) => copy_at(None),
+    };
+    if let Ok(rid) = std::env::var("POC_RID") {
+        lower_process(rid.parse().unwrap());
+    }
+    let msg = ClientMsg::Hello {
+        proto: PROTO,
+        role: Role::Window,
+        version: "poc".into(),
+    };
+    let written = if std::env::var("POC_PLAIN").is_ok() {
+        frame::write(&mut raw, &msg, CLIENT_LIMIT)
+    } else {
+        impersonating(&token, || frame::write(&mut raw, &msg, CLIENT_LIMIT))
+    };
+    if let Err(e) = written {
+        return println!("POC: write failed {e}");
+    }
+    match frame::read::<_, ServerMsg>(&mut raw, SERVER_LIMIT) {
+        Ok(ServerMsg::Welcome { level, .. }) => println!("POC: connected {level:?}"),
+        Ok(other) => println!("POC: unexpected {other:?}"),
+        Err(e) => println!("POC: refused {e}"),
+    }
+}
+
+/// Run by hand in the Sandbox with `POC_PIPE` set to the service's pipe: a standard
+/// user's token at Medium must not add an instance to it. In-process the test user owns
+/// the pipe, so there is nothing to check.
+#[test]
+#[ignore = "run in the Sandbox against the service"]
+fn instance_child() {
+    let Ok(name) = std::env::var("POC_PIPE") else {
+        return;
+    };
+    let stop = Arc::new(Event::new().unwrap());
+    match impersonating(&standard_copy(0x2000), || {
+        Pipe::create(&name, PIPE_SDDL, false, stop)
+    }) {
+        Ok(_) => println!("POC: instance created"),
+        Err(e) => println!("POC: instance refused {e}"),
+    }
+}
+
 #[test]
 fn server_outside_session_zero_is_rejected() {
     let name = name();
@@ -110,7 +224,7 @@ fn server_outside_session_zero_is_rejected() {
 fn second_server_on_the_same_name_fails() {
     let name = name();
     let _server = start(&name);
-    assert!(Server::start(&name, "test", Arc::new(Test::default())).is_err());
+    assert!(Server::start(&name, "test", Test::new(Mode::Plain)).is_err());
 }
 
 #[test]
@@ -130,9 +244,9 @@ fn client_reconnects_after_server_restart() {
     assert_eq!(client.ping().unwrap_err(), UNAVAILABLE);
     let deadline = Instant::now() + WAIT;
     let _server = loop {
-        match Server::start(&name, "test", Arc::new(Test::default())) {
+        match Server::start(&name, "test", Test::new(Mode::Plain)) {
             Ok(server) => break server,
-            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
             Err(e) => panic!("{e}"),
         }
     };
@@ -141,30 +255,99 @@ fn client_reconnects_after_server_restart() {
 }
 
 #[test]
-fn pending_call_fails_when_the_server_goes() {
+fn stopping_waits_for_calls_and_drops_clients() {
     let name = name();
-    let (release, gate) = channel();
-    let handler = Arc::new(Test {
-        gate: Mutex::new(Some(gate)),
-    });
-    let server = Server::start(&name, "test", handler).unwrap();
+    let handler = Test::new(Mode::Gated);
+    let server = Server::start(&name, "test", handler.clone()).unwrap();
     let (client, notices) = Client::connect(options(&name)).unwrap();
+    let (_idle, idle_notices) = Client::connect(options(&name)).unwrap();
     let client = Arc::new(client);
     let call = {
         let client = client.clone();
-        std::thread::spawn(move || client.ping())
+        thread::spawn(move || client.ping())
     };
-    std::thread::sleep(Duration::from_millis(100));
+    thread::sleep(Duration::from_millis(100));
+    let opener = {
+        let handler = handler.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            handler.open();
+        })
+    };
+    let started = Instant::now();
     drop(server);
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(400), "{took:?}");
+    assert!(took < Duration::from_secs(3), "{took:?}");
     assert_eq!(call.join().unwrap().unwrap_err(), UNAVAILABLE);
     assert_eq!(next(&notices), Notice::Disconnected);
-    let _ = release.send(());
+    assert_eq!(next(&idle_notices), Notice::Disconnected);
+    opener.join().unwrap();
+}
+
+#[test]
+fn replies_reach_their_calls_out_of_order() {
+    let name = name();
+    let handler = Test::new(Mode::FirstWaits);
+    let _server = Server::start(&name, "test", handler.clone()).unwrap();
+    let (client, _) = Client::connect(options(&name)).unwrap();
+    let client = Arc::new(client);
+    let first = {
+        let client = client.clone();
+        thread::spawn(move || client.ping())
+    };
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(client.ping().unwrap(), "pong2");
+    assert!(!first.is_finished());
+    handler.open();
+    assert_eq!(first.join().unwrap().unwrap(), "pong1");
+}
+
+#[test]
+fn calls_over_the_limit_are_busy() {
+    let name = name();
+    let handler = Test::new(Mode::Gated);
+    let _server = Server::start(&name, "test", handler.clone()).unwrap();
+    let (client, _) = Client::connect(options(&name)).unwrap();
+    let client = Arc::new(client);
+    let calls: Vec<_> = (0..16)
+        .map(|_| {
+            let client = client.clone();
+            thread::spawn(move || client.ping())
+        })
+        .collect();
+    let deadline = Instant::now() + WAIT;
+    while handler.count.load(Ordering::SeqCst) < 16 {
+        assert!(Instant::now() < deadline, "calls never reached the handler");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(client.ping().unwrap_err(), BUSY);
+    handler.open();
+    for call in calls {
+        assert_eq!(call.join().unwrap().unwrap(), "pong");
+    }
+    assert_eq!(client.ping().unwrap(), "pong");
+}
+
+#[test]
+fn panicking_handler_answers_with_an_error() {
+    let name = name();
+    let _server = Server::start(&name, "test", Test::new(Mode::Panics)).unwrap();
+    let (client, _) = Client::connect(options(&name)).unwrap();
+    for _ in 0..20 {
+        assert_eq!(client.ping().unwrap_err(), INTERNAL);
+    }
+    // More panics than the call limit: their slots came back.
+    assert_eq!(client.ping().unwrap(), "pong");
 }
 
 #[test]
 fn events_reach_the_chosen_clients() {
     let name = name();
     let server = start(&name);
+    if elevated() {
+        return;
+    }
     let (client, notices) = Client::connect(options(&name)).unwrap();
     let (_medium, medium_notices) = as_level(0x2000, || Client::connect(options(&name))).unwrap();
     server.broadcast(crate::Event::Activate, |peer, _| {
@@ -172,10 +355,7 @@ fn events_reach_the_chosen_clients() {
     });
     assert_eq!(next(&medium_notices), Notice::Event(crate::Event::Activate));
     if client.level() == Some(Level::High) {
-        assert_eq!(
-            notices.recv_timeout(Duration::from_millis(200)),
-            Err(RecvTimeoutError::Timeout)
-        );
+        assert_eq!(notices.recv_timeout(Duration::from_millis(200)), None);
     }
 }
 
@@ -189,7 +369,7 @@ impl Read for Raw {
 
 impl Write for Raw {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf)
+        self.0.write(buf, 10_000)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -261,6 +441,29 @@ fn first_message_must_be_hello() {
     };
     frame::write(&mut raw, &msg, CLIENT_LIMIT).unwrap();
     assert!(closed(&mut raw));
+}
+
+#[test]
+fn slow_hello_is_cut_off() {
+    let name = name();
+    let _server = start(&name);
+    let mut raw = raw(&name);
+    let started = Instant::now();
+    raw.write_all(b"\x40\0").unwrap();
+    assert!(closed(&mut raw));
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(4), "{took:?}");
+    assert!(took < Duration::from_secs(8), "{took:?}");
+}
+
+#[test]
+fn connections_waiting_for_hello_are_limited() {
+    let name = name();
+    let _server = start(&name);
+    let _waiting: Vec<Raw> = (0..4).map(|_| raw(&name)).collect();
+    thread::sleep(Duration::from_millis(200));
+    let mut fifth = raw(&name);
+    assert!(closed(&mut fifth));
 }
 
 #[test]

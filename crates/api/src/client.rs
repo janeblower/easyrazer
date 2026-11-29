@@ -2,16 +2,17 @@
 //! over the connection and reconnects when it drops.
 
 use crate::frame::{self, CLIENT_LIMIT, SERVER_LIMIT};
+use crate::notices::{self, Receiver};
 use crate::pipe::{self, Event, Pipe};
 use crate::{
     Api, ClientMsg, Helper, Level, PROTO, Request, Role, SERVICE_NAME, ServerMsg, TrayCmd,
-    UNAVAILABLE,
+    UNAVAILABLE, lock,
 };
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -38,7 +39,7 @@ pub struct Options {
     pub trust: Trust,
 }
 
-/// What the client hears besides replies.
+/// What the client hears besides replies; read through `Notices`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Notice {
     Event(crate::Event),
@@ -53,6 +54,22 @@ pub enum Notice {
         version: String,
     },
 }
+
+impl Notice {
+    /// Stream notices that a newer one replaces, dropped first when the reader falls behind.
+    fn is_stale(&self) -> bool {
+        match self {
+            Notice::Event(event) => event.is_stream(),
+            Notice::Tray(_)
+            | Notice::Disconnected
+            | Notice::Reconnected { .. }
+            | Notice::Incompatible { .. } => false,
+        }
+    }
+}
+
+/// The client's notices, in order.
+pub type Notices = Receiver<Notice>;
 
 type Pending = HashMap<u64, Sender<Result<serde_json::Value, String>>>;
 
@@ -74,7 +91,7 @@ struct Shared {
     stop: Arc<Event>,
     next: AtomicU64,
     state: Mutex<State>,
-    notices: Sender<Notice>,
+    notices: notices::Sender<Notice>,
 }
 
 pub struct Client {
@@ -95,8 +112,8 @@ impl From<io::Error> for Failure {
 
 impl Client {
     /// Connects within 5 s; after that the connection is kept up in the background.
-    pub fn connect(options: Options) -> io::Result<(Self, Receiver<Notice>)> {
-        let (notices, receiver) = mpsc::channel();
+    pub fn connect(options: Options) -> io::Result<(Self, Notices)> {
+        let (notices, receiver) = notices::channel(Notice::is_stale);
         let stop = Arc::new(Event::new()?);
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         let mut delay = FIRST_RETRY;
@@ -142,12 +159,12 @@ impl Client {
 
     /// The level the service granted on the current connection.
     pub fn level(&self) -> Option<Level> {
-        self.shared.state.lock().unwrap().level
+        lock(&self.shared.state).level
     }
 
     /// Asks for the depth and HID log streams; repeated after every reconnect.
     pub fn subscribe(&self, depth: bool, hid_log: bool) {
-        let mut state = self.shared.state.lock().unwrap();
+        let mut state = lock(&self.shared.state);
         state.subscription = Some((depth, hid_log));
         if let Some(link) = &state.link {
             let _ = link.outgoing.send(ClientMsg::Subscribe { depth, hid_log });
@@ -156,7 +173,7 @@ impl Client {
 
     /// Sends a helper message if connected; they are hints, so a lost one is fine.
     pub fn helper(&self, msg: Helper) {
-        if let Some(link) = &self.shared.state.lock().unwrap().link {
+        if let Some(link) = &lock(&self.shared.state).link {
             let _ = link.outgoing.send(ClientMsg::Helper(msg));
         }
     }
@@ -167,7 +184,7 @@ impl Api for Client {
         let id = self.shared.next.fetch_add(1, Ordering::Relaxed);
         let (reply, receiver) = mpsc::channel();
         {
-            let mut state = self.shared.state.lock().unwrap();
+            let mut state = lock(&self.shared.state);
             let Some(link) = &state.link else {
                 return Err(UNAVAILABLE.into());
             };
@@ -205,7 +222,8 @@ struct Writer(Arc<Pipe>);
 
 impl Write for Writer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf)
+        self.0
+            .write(buf, windows_sys::Win32::System::Threading::INFINITE)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -271,7 +289,7 @@ fn install(shared: &Shared, pipe: Arc<Pipe>, level: Level) -> io::Result<()> {
                 }
             }
         })?;
-    let mut state = shared.state.lock().unwrap();
+    let mut state = lock(&shared.state);
     if let Some((depth, hid_log)) = state.subscription {
         let _ = outgoing.send(ClientMsg::Subscribe { depth, hid_log });
     }
@@ -284,7 +302,7 @@ fn supervise(shared: Arc<Shared>, mut reader: Reader) {
     loop {
         read_loop(&shared, &mut reader);
         {
-            let mut state = shared.state.lock().unwrap();
+            let mut state = lock(&shared.state);
             if let Some(link) = state.link.take() {
                 link.pipe.cancel();
             }
@@ -296,7 +314,7 @@ fn supervise(shared: Arc<Shared>, mut reader: Reader) {
         if shared.stop.is_set() {
             return;
         }
-        let _ = shared.notices.send(Notice::Disconnected);
+        shared.notices.send(Notice::Disconnected);
         let Some(next) = reconnect(&shared) else {
             return;
         };
@@ -311,16 +329,16 @@ fn read_loop(shared: &Shared, reader: &mut Reader) {
         };
         match msg {
             ServerMsg::Reply { id, value } => {
-                let reply = shared.state.lock().unwrap().pending.remove(&id);
+                let reply = lock(&shared.state).pending.remove(&id);
                 if let Some(reply) = reply {
                     let _ = reply.send(value);
                 }
             }
             ServerMsg::Event(event) => {
-                let _ = shared.notices.send(Notice::Event(event));
+                shared.notices.send(Notice::Event(event));
             }
             ServerMsg::Tray(cmd) => {
-                let _ = shared.notices.send(Notice::Tray(cmd));
+                shared.notices.send(Notice::Tray(cmd));
             }
             ServerMsg::Welcome { .. } | ServerMsg::Incompatible { .. } => return,
         }
@@ -337,13 +355,13 @@ fn reconnect(shared: &Shared) -> Option<Reader> {
         match establish(&shared.options, &shared.stop) {
             Ok((pipe, reader, level)) => {
                 if install(shared, pipe, level).is_ok() {
-                    let _ = shared.notices.send(Notice::Reconnected { level });
+                    shared.notices.send(Notice::Reconnected { level });
                     return Some(reader);
                 }
             }
             Err(Failure::Incompatible { proto, version }) => {
                 if !incompatible {
-                    let _ = shared.notices.send(Notice::Incompatible { proto, version });
+                    shared.notices.send(Notice::Incompatible { proto, version });
                 }
                 incompatible = true;
             }

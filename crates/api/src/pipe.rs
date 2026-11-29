@@ -5,18 +5,19 @@ use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT, HANDLE,
+    INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, RevertToSelf,
-    SECURITY_ATTRIBUTES, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel,
-    TokenIsAppContainer, TokenSessionId, TokenUser,
+    SECURITY_ATTRIBUTES, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER,
+    TokenIntegrityLevel, TokenIsAppContainer, TokenSessionId, TokenStatistics, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_READ_DATA,
@@ -35,16 +36,21 @@ use windows_sys::Win32::System::Services::{
     SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS_PROCESS,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentThread, INFINITE, OpenThreadToken, SetEvent, WaitForMultipleObjects,
+    CreateEventW, GetCurrentThread, INFINITE, OpenProcess, OpenProcessToken, OpenThreadToken,
+    PROCESS_QUERY_LIMITED_INFORMATION, ResetEvent, SetEvent, WaitForMultipleObjects,
 };
 
-/// SYSTEM and administrators get everything, interactive users read and write, network
-/// logons nothing; the Medium no-write-up label keeps Low and AppContainer clients out.
-/// No owner: it defaults to the creator, SYSTEM in the service, and naming SYSTEM from
-/// any other process fails with `ERROR_INVALID_OWNER`.
-pub const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(D;;GA;;;NU)S:(ML;;NW;;;ME)";
+/// SYSTEM, administrators and the owner get everything; interactive users read and write
+/// but may not add instances (`0x12019b` is generic read and write without
+/// `FILE_CREATE_PIPE_INSTANCE`); network logons nothing; the Medium no-write-up, no-read-up
+/// label keeps Low and AppContainer clients out. No owner is named: it defaults to the
+/// creator, SYSTEM in the service (naming SYSTEM from any other process fails with
+/// `ERROR_INVALID_OWNER`); owner rights let a `--console` server or a test add instances.
+pub const PIPE_SDDL: &str =
+    "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x12019b;;;IU)(D;;GA;;;NU)S:(ML;;NWNR;;;ME)";
 
 const BUFFER: u32 = 64 * 1024;
+const BUSY_POLL_MS: u32 = 50;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -67,6 +73,10 @@ fn check(ok: i32) -> io::Result<()> {
     }
 }
 
+fn is_os(e: &io::Error, code: u32) -> bool {
+    e.raw_os_error() == Some(code as i32)
+}
+
 /// A manual-reset event.
 pub struct Event(OwnedHandle);
 
@@ -82,12 +92,17 @@ impl Event {
     }
 
     pub fn is_set(&self) -> bool {
-        matches!(wait_any(&[self.raw()], 0), Ok(Some(0)))
+        self.wait(0)
     }
 
     /// Waits up to `ms` for the event; false on timeout.
     pub fn wait(&self, ms: u32) -> bool {
         matches!(wait_any(&[self.raw()], ms), Ok(Some(0)))
+    }
+
+    fn reset(&self) {
+        // SAFETY: the event handle is owned and live.
+        unsafe { ResetEvent(self.0.as_raw_handle()) };
     }
 
     fn raw(&self) -> HANDLE {
@@ -106,19 +121,25 @@ fn wait_any(handles: &[HANDLE], ms: u32) -> io::Result<Option<usize>> {
     }
 }
 
-/// One end of a connection, shared by its reader and writer threads.
+/// One end of a connection, shared by one reading and one writing thread; each direction
+/// reuses its own completion event.
 pub struct Pipe {
     handle: OwnedHandle,
     cancel: Event,
     stop: Option<Arc<Event>>,
+    read_done: Event,
+    write_done: Event,
 }
 
-/// The client token as the server sees it through impersonation.
-pub struct ClientToken {
+/// What the server needs from a client token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenFacts {
     pub rid: u32,
     pub app_container: bool,
     pub sid: String,
     pub session: u32,
+    /// The logon session, `TokenStatistics.AuthenticationId`.
+    pub logon: u64,
 }
 
 enum Op<'a> {
@@ -133,6 +154,8 @@ impl Pipe {
             handle,
             cancel: Event::new()?,
             stop,
+            read_done: Event::new()?,
+            write_done: Event::new()?,
         })
     }
 
@@ -178,11 +201,15 @@ impl Pipe {
         Self::new(handle?, Some(stop))
     }
 
-    /// Opens the client end, waiting up to `ms` while all instances are busy. The service
-    /// may identify the client but not act as it.
+    /// Opens the client end, waiting up to `ms` while all instances are busy, or until
+    /// `stop`. The service may identify the client but not act as it.
     pub fn open(name: &str, ms: u32, stop: Option<Arc<Event>>) -> io::Result<Self> {
         let name = wide(name);
+        let deadline = Instant::now() + Duration::from_millis(ms.into());
         loop {
+            if stop.as_ref().is_some_and(|s| s.is_set()) {
+                return Err(cancelled());
+            }
             // SAFETY: the name is NUL-terminated and lives through the call; nothing is inherited.
             let handle = unsafe {
                 CreateFileW(
@@ -197,13 +224,20 @@ impl Pipe {
             };
             match owned(handle) {
                 Ok(handle) => return Self::new(handle, stop),
-                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                Err(e) if is_os(&e, ERROR_PIPE_BUSY) => {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "pipe busy"));
+                    }
+                    // Short waits, so `stop` is noticed between them.
                     // SAFETY: the name is NUL-terminated and lives through the call.
-                    if unsafe { WaitNamedPipeW(name.as_ptr(), ms) } == 0 {
-                        return Err(io::Error::last_os_error());
+                    if unsafe { WaitNamedPipeW(name.as_ptr(), BUSY_POLL_MS) } == 0 {
+                        let e = io::Error::last_os_error();
+                        if !is_os(&e, ERROR_SEM_TIMEOUT) && !is_os(&e, ERROR_FILE_NOT_FOUND) {
+                            return Err(e);
+                        }
                     }
                 }
-                Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
+                Err(e) if is_os(&e, ERROR_FILE_NOT_FOUND) => {
                     return Err(io::Error::new(io::ErrorKind::NotFound, "pipe not found"));
                 }
                 Err(e) => return Err(e),
@@ -218,19 +252,13 @@ impl Pipe {
 
     pub fn read(&self, buf: &mut [u8], ms: u32) -> io::Result<usize> {
         match self.transfer(Op::Read(buf), ms) {
-            Err(e)
-                if [ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED]
-                    .map(|c| Some(c as i32))
-                    .contains(&e.raw_os_error()) =>
-            {
-                Ok(0)
-            }
+            Err(e) if is_os(&e, ERROR_BROKEN_PIPE) || is_os(&e, ERROR_PIPE_NOT_CONNECTED) => Ok(0),
             other => other,
         }
     }
 
-    pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
-        self.transfer(Op::Write(buf), INFINITE)
+    pub fn write(&self, buf: &[u8], ms: u32) -> io::Result<usize> {
+        self.transfer(Op::Write(buf), ms)
     }
 
     /// Drops the client from a server instance at once, unread data included, even while
@@ -247,15 +275,18 @@ impl Pipe {
     }
 
     fn transfer(&self, op: Op<'_>, ms: u32) -> io::Result<usize> {
-        let mut waits = vec![self.cancel.raw()];
+        let done = match op {
+            Op::Write(_) => &self.write_done,
+            Op::Connect | Op::Read(_) => &self.read_done,
+        };
+        let mut waits = vec![done.raw(), self.cancel.raw()];
         waits.extend(self.stop.as_ref().map(|s| s.raw()));
-        if wait_any(&waits, 0)?.is_some() {
+        if wait_any(&waits[1..], 0)?.is_some() {
             return Err(cancelled());
         }
-        let event = Event::new()?;
-        waits.insert(0, event.raw());
+        done.reset();
         let mut overlapped = OVERLAPPED {
-            hEvent: event.raw(),
+            hEvent: done.raw(),
             ..Default::default()
         };
         let mut bytes = 0;
@@ -289,10 +320,10 @@ impl Pipe {
             return Ok(bytes as usize);
         }
         let error = io::Error::last_os_error();
-        if connecting && error.raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32) {
+        if connecting && is_os(&error, ERROR_PIPE_CONNECTED) {
             return Ok(0);
         }
-        if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+        if !is_os(&error, ERROR_IO_PENDING) {
             return Err(error);
         }
         let waited = wait_any(&waits, ms);
@@ -341,8 +372,9 @@ impl Pipe {
         Ok(session)
     }
 
-    /// Reads the client's token. Fails until the client has written something.
-    pub fn client_token(&self) -> io::Result<ClientToken> {
+    /// The token the client connected with, which may be one its thread impersonates.
+    /// Fails until the client has written something.
+    pub fn client_token(&self) -> io::Result<TokenFacts> {
         // SAFETY: the pipe is live and connected.
         check(unsafe { ImpersonateNamedPipeClient(self.handle.as_raw_handle()) })?;
         let mut token = ptr::null_mut();
@@ -358,36 +390,53 @@ impl Pipe {
         if opened == 0 {
             return Err(error);
         }
-        let token = owned(token)?;
-        let label = query(&token, TokenIntegrityLevel)?;
-        // SAFETY: the buffer holds a TOKEN_MANDATORY_LABEL whose SID points into it.
-        let rid = unsafe {
-            let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
-            let count = *GetSidSubAuthorityCount(sid);
-            if count == 0 {
-                return Err(io::Error::other("integrity label without a RID"));
-            }
-            *GetSidSubAuthority(sid, count as u32 - 1)
-        };
-        let user = query(&token, TokenUser)?;
-        // SAFETY: the buffer holds a TOKEN_USER whose SID points into it.
-        let sid = sid_string(unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid })?;
-        let session = query(&token, TokenSessionId)?;
-        let app_container = query(&token, TokenIsAppContainer)?;
-        // SAFETY: both classes are a u32; the buffers are 8-aligned and at least that long.
-        let (session, app_container) = unsafe {
-            (
-                *session.as_ptr().cast::<u32>(),
-                *app_container.as_ptr().cast::<u32>(),
-            )
-        };
-        Ok(ClientToken {
-            rid,
-            app_container: app_container != 0,
-            sid,
-            session,
-        })
+        facts(&owned(token)?)
     }
+}
+
+/// The primary token of process `pid`.
+pub fn process_token(pid: u32) -> io::Result<TokenFacts> {
+    // SAFETY: takes values only; the handle goes straight to `owned`.
+    let process = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
+    let mut token = ptr::null_mut();
+    // SAFETY: the process handle is live; `token` is writable.
+    check(unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) })?;
+    facts(&owned(token)?)
+}
+
+fn facts(token: &OwnedHandle) -> io::Result<TokenFacts> {
+    let label = query(token, TokenIntegrityLevel)?;
+    // SAFETY: the buffer holds a TOKEN_MANDATORY_LABEL whose SID points into it.
+    let rid = unsafe {
+        let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        let count = *GetSidSubAuthorityCount(sid);
+        if count == 0 {
+            return Err(io::Error::other("integrity label without a RID"));
+        }
+        *GetSidSubAuthority(sid, count as u32 - 1)
+    };
+    let user = query(token, TokenUser)?;
+    // SAFETY: the buffer holds a TOKEN_USER whose SID points into it.
+    let sid = sid_string(unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid })?;
+    let session = query(token, TokenSessionId)?;
+    let app_container = query(token, TokenIsAppContainer)?;
+    let statistics = query(token, TokenStatistics)?;
+    // SAFETY: the buffers are 8-aligned and hold a u32, a u32 and a TOKEN_STATISTICS.
+    let (session, app_container, logon) = unsafe {
+        let logon = (*statistics.as_ptr().cast::<TOKEN_STATISTICS>()).AuthenticationId;
+        (
+            *session.as_ptr().cast::<u32>(),
+            *app_container.as_ptr().cast::<u32>(),
+            (u64::from(logon.HighPart as u32) << 32) | u64::from(logon.LowPart),
+        )
+    };
+    Ok(TokenFacts {
+        rid,
+        app_container: app_container != 0,
+        sid,
+        session,
+        logon,
+    })
 }
 
 fn cancelled() -> io::Error {
@@ -477,47 +526,20 @@ pub fn service_pid(name: &str) -> io::Result<Option<u32>> {
 
 #[cfg(test)]
 pub mod testing {
-    //! Runs code on this thread under a copy of the process token at a lower integrity level.
+    //! Token tricks for tests: lower-integrity copies, impersonation, lowering the process.
 
     use super::*;
     use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
     use windows_sys::Win32::Security::{
-        DuplicateTokenEx, GetLengthSid, SID_AND_ATTRIBUTES, SecurityImpersonation,
-        SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
-        TokenImpersonation,
+        CreateRestrictedToken, DuplicateTokenEx, GetLengthSid, SID_AND_ATTRIBUTES,
+        SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
+        TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TokenImpersonation,
     };
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcessToken, SetThreadToken,
-    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetThreadToken};
 
     const SE_GROUP_INTEGRITY: u32 = 0x20;
 
-    pub fn as_level<T>(rid: u32, f: impl FnOnce() -> T) -> T {
-        let mut process = ptr::null_mut();
-        // SAFETY: the pseudo-handle needs no closing; `process` is writable.
-        check(unsafe {
-            OpenProcessToken(
-                GetCurrentProcess(),
-                TOKEN_DUPLICATE | TOKEN_QUERY,
-                &mut process,
-            )
-        })
-        .unwrap();
-        let process = owned(process).unwrap();
-        let mut token = ptr::null_mut();
-        // SAFETY: the source token is live; `token` is writable.
-        check(unsafe {
-            DuplicateTokenEx(
-                process.as_raw_handle(),
-                TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_ADJUST_DEFAULT,
-                ptr::null(),
-                SecurityImpersonation,
-                TokenImpersonation,
-                &mut token,
-            )
-        })
-        .unwrap();
-        let token = owned(token).unwrap();
+    fn set_level(token: &OwnedHandle, rid: u32) {
         let mut sid = ptr::null_mut();
         // SAFETY: the string is NUL-terminated; `sid` is writable.
         check(unsafe { ConvertStringSidToSidW(wide(&format!("S-1-16-{rid}")).as_ptr(), &mut sid) })
@@ -540,6 +562,40 @@ pub mod testing {
         // SAFETY: the SID came from LocalAlloc in the converter.
         unsafe { LocalFree(sid) };
         check(set).unwrap();
+    }
+
+    fn process_handle(access: u32) -> OwnedHandle {
+        let mut token = ptr::null_mut();
+        // SAFETY: the pseudo-handle needs no closing; `token` is writable.
+        check(unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut token) }).unwrap();
+        owned(token).unwrap()
+    }
+
+    /// An impersonation copy of the process token, at integrity `rid` if given.
+    pub fn copy_at(rid: Option<u32>) -> OwnedHandle {
+        let process = process_handle(TOKEN_DUPLICATE | TOKEN_QUERY);
+        let mut token = ptr::null_mut();
+        // SAFETY: the source token is live; `token` is writable.
+        check(unsafe {
+            DuplicateTokenEx(
+                process.as_raw_handle(),
+                TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_ADJUST_DEFAULT,
+                ptr::null(),
+                SecurityImpersonation,
+                TokenImpersonation,
+                &mut token,
+            )
+        })
+        .unwrap();
+        let token = owned(token).unwrap();
+        if let Some(rid) = rid {
+            set_level(&token, rid);
+        }
+        token
+    }
+
+    /// Runs `f` on this thread impersonating `token`.
+    pub fn impersonating<T>(token: &OwnedHandle, f: impl FnOnce() -> T) -> T {
         // SAFETY: null thread means this thread; the token is an impersonation token.
         check(unsafe { SetThreadToken(ptr::null(), token.as_raw_handle()) }).unwrap();
         struct Revert;
@@ -551,5 +607,120 @@ pub mod testing {
         }
         let _revert = Revert;
         f()
+    }
+
+    /// An impersonation copy of the process token without the administrators group, at
+    /// integrity `rid`: a standard user's token even in an admin's process.
+    pub fn standard_copy(rid: u32) -> OwnedHandle {
+        let process = process_handle(TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY);
+        let mut admins = ptr::null_mut();
+        // SAFETY: the string is NUL-terminated; `admins` is writable.
+        check(unsafe { ConvertStringSidToSidW(wide("S-1-5-32-544").as_ptr(), &mut admins) })
+            .unwrap();
+        let deny = SID_AND_ATTRIBUTES {
+            Sid: admins,
+            Attributes: 0,
+        };
+        let mut restricted = ptr::null_mut();
+        // SAFETY: the token is live; `deny` and its SID live through the call.
+        let made = unsafe {
+            CreateRestrictedToken(
+                process.as_raw_handle(),
+                0,
+                1,
+                &deny,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                &mut restricted,
+            )
+        };
+        // SAFETY: the SID came from LocalAlloc in the converter.
+        unsafe { LocalFree(admins) };
+        check(made).unwrap();
+        let restricted = owned(restricted).unwrap();
+        let mut token = ptr::null_mut();
+        // SAFETY: the source token is live; `token` is writable.
+        check(unsafe {
+            DuplicateTokenEx(
+                restricted.as_raw_handle(),
+                TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_ADJUST_DEFAULT,
+                ptr::null(),
+                SecurityImpersonation,
+                TokenImpersonation,
+                &mut token,
+            )
+        })
+        .unwrap();
+        let token = owned(token).unwrap();
+        set_level(&token, rid);
+        token
+    }
+
+    pub fn as_level<T>(rid: u32, f: impl FnOnce() -> T) -> T {
+        impersonating(&copy_at(Some(rid)), f)
+    }
+
+    /// Opens the client end with dynamic context tracking: the server sees whatever token
+    /// the writing thread has at each write, as an attacker's client would arrange.
+    pub fn open_dynamic(name: &str) -> Pipe {
+        use windows_sys::Win32::Storage::FileSystem::SECURITY_CONTEXT_TRACKING;
+        // SAFETY: the name is NUL-terminated and lives through the call; nothing is inherited.
+        let handle = unsafe {
+            CreateFileW(
+                wide(name).as_ptr(),
+                FILE_READ_DATA | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES,
+                0,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED
+                    | SECURITY_SQOS_PRESENT
+                    | SECURITY_IDENTIFICATION
+                    | SECURITY_CONTEXT_TRACKING,
+                ptr::null_mut(),
+            )
+        };
+        Pipe::new(owned(handle).unwrap(), None).unwrap()
+    }
+
+    /// An impersonation token of another account, from its password.
+    pub fn logon(user: &str, password: &str) -> OwnedHandle {
+        use windows_sys::Win32::Security::{
+            LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, LogonUserW,
+        };
+        let mut primary = ptr::null_mut();
+        // SAFETY: the strings are NUL-terminated; `primary` is writable.
+        check(unsafe {
+            LogonUserW(
+                wide(user).as_ptr(),
+                wide(".").as_ptr(),
+                wide(password).as_ptr(),
+                LOGON32_LOGON_INTERACTIVE,
+                LOGON32_PROVIDER_DEFAULT,
+                &mut primary,
+            )
+        })
+        .unwrap();
+        let primary = owned(primary).unwrap();
+        let mut token = ptr::null_mut();
+        // SAFETY: the source token is live; `token` is writable.
+        check(unsafe {
+            DuplicateTokenEx(
+                primary.as_raw_handle(),
+                TOKEN_QUERY | TOKEN_IMPERSONATE,
+                ptr::null(),
+                SecurityImpersonation,
+                TokenImpersonation,
+                &mut token,
+            )
+        })
+        .unwrap();
+        owned(token).unwrap()
+    }
+
+    /// Lowers the whole process; only for a child process spawned for one test.
+    pub fn lower_process(rid: u32) {
+        set_level(&process_handle(TOKEN_ADJUST_DEFAULT | TOKEN_QUERY), rid);
     }
 }

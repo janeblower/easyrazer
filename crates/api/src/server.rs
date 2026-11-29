@@ -1,10 +1,11 @@
-//! The service end: accepts clients, works out their level from their token and runs
-//! their calls on a `Handler`.
+//! The service end: accepts clients, grades them by their tokens and runs their calls on
+//! a `Handler`.
 
 use crate::frame::{self, CLIENT_LIMIT, SERVER_LIMIT};
-use crate::pipe::{Event, PIPE_SDDL, Pipe};
+use crate::pipe::{self, Event, PIPE_SDDL, Pipe, TokenFacts};
 use crate::{
-    ACCESS_DENIED, BUSY, ClientMsg, Handler, Level, PROTO, Role, ServerMsg, dispatch, level,
+    ACCESS_DENIED, BUSY, ClientMsg, Handler, INTERNAL, Level, PROTO, Role, ServerMsg, dispatch,
+    level, lock,
 };
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -12,14 +13,26 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_CONNECTIONS: usize = 32;
-const MAX_PER_ROLE: usize = 4;
+/// Connections only High clients may take, so Medium ones cannot crowd out the window.
+const HIGH_RESERVE: usize = 8;
+/// Per (session, level, role).
+const MAX_PER_KIND: usize = 4;
+/// Connections of one session that have not finished `Hello` yet.
+const MAX_GREETING: usize = 4;
 const MAX_CALLS: usize = 16;
+const MAX_SERVER_CALLS: usize = 64;
 const QUEUE: usize = 4096;
-const HELLO_TIMEOUT_MS: u32 = 5000;
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// A client that stops reading loses its connection instead of holding the slot.
+const WRITE_TIMEOUT_MS: u32 = 10_000;
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_secs(1);
+const LOG_WINDOW: Duration = Duration::from_secs(10);
+const LOG_LINES: u32 = 20;
+const LOG_TEXT: usize = 200;
 
 /// Who is on the other end of a connection, fixed when it is accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,14 +57,24 @@ struct Connection {
     queue: SyncSender<ServerMsg>,
 }
 
+#[derive(Default)]
+struct LogBudget {
+    since: Option<Instant>,
+    lines: u32,
+    dropped: u32,
+}
+
 struct Shared {
     name: String,
     version: String,
     handler: Arc<dyn Handler>,
     stop: Arc<Event>,
-    open: AtomicUsize,
+    open: Arc<AtomicUsize>,
+    calls: Arc<AtomicUsize>,
     next: AtomicU64,
     connections: Mutex<HashMap<u64, Connection>>,
+    greeting: Mutex<HashMap<u32, usize>>,
+    budget: Mutex<LogBudget>,
 }
 
 pub struct Server {
@@ -70,9 +93,12 @@ impl Server {
             version: version.into(),
             handler,
             stop,
-            open: AtomicUsize::new(0),
+            open: Arc::default(),
+            calls: Arc::default(),
             next: AtomicU64::new(0),
-            connections: Mutex::new(HashMap::new()),
+            connections: Mutex::default(),
+            greeting: Mutex::default(),
+            budget: Mutex::default(),
         });
         let accept = {
             let shared = shared.clone();
@@ -88,8 +114,7 @@ impl Server {
 
     /// Queues `event` for every connection `to` picks, dropping it where the queue is full.
     pub fn broadcast(&self, event: crate::Event, to: impl Fn(&Peer, Subscription) -> bool) {
-        let connections = self.shared.connections.lock().unwrap();
-        for connection in connections.values() {
+        for connection in lock(&self.shared.connections).values() {
             if to(&connection.peer, connection.subscription) {
                 let _ = connection.queue.try_send(ServerMsg::Event(event.clone()));
             }
@@ -98,12 +123,82 @@ impl Server {
 }
 
 impl Drop for Server {
+    /// Stops accepting, closes every connection and waits up to 5 s for calls in flight.
     fn drop(&mut self) {
         self.shared.stop.set();
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
         }
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while self.shared.open.load(Ordering::Acquire) + self.shared.calls.load(Ordering::Acquire)
+            > 0
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
     }
+}
+
+/// A taken unit of a counted limit, given back on drop, unwinding included.
+struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    fn take(counter: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        if counter.fetch_add(1, Ordering::AcqRel) >= max {
+            counter.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self(counter.clone()))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Shared {
+    /// Logs a line about a client: escaped, cut short and rate-limited, since clients
+    /// choose what goes into it.
+    fn client_log(&self, text: &str) {
+        let mut budget = lock(&self.budget);
+        let now = Instant::now();
+        if budget.since.is_none_or(|since| now - since > LOG_WINDOW) {
+            if budget.dropped > 0 {
+                let dropped = budget.dropped;
+                self.handler
+                    .log(&format!("{dropped} client log lines suppressed"));
+            }
+            *budget = LogBudget {
+                since: Some(now),
+                ..LogBudget::default()
+            };
+        }
+        if budget.lines >= LOG_LINES {
+            budget.dropped += 1;
+            return;
+        }
+        budget.lines += 1;
+        drop(budget);
+        self.handler.log(&clean(text));
+    }
+}
+
+/// `text` on one line with control characters escaped, cut to `LOG_TEXT` characters.
+fn clean(text: &str) -> String {
+    let mut escaped = text.chars().flat_map(|c| {
+        let escape = c.is_control().then(|| c.escape_default());
+        escape
+            .into_iter()
+            .flatten()
+            .chain((!c.is_control()).then_some(c))
+    });
+    let mut clean: String = escaped.by_ref().take(LOG_TEXT).collect();
+    if escaped.next().is_some() {
+        clean.push('…');
+    }
+    clean
 }
 
 /// Keeps one listening instance open at all times: while any instance exists the name is
@@ -128,43 +223,52 @@ fn accept_loop(shared: Arc<Shared>, mut listening: Pipe) {
                 }
             }
         };
-        let connected = std::mem::replace(&mut listening, next);
-        match accepted {
-            Ok(()) if shared.open.load(Ordering::Relaxed) >= MAX_CONNECTIONS => {
-                shared.handler.log("too many connections");
-            }
-            Ok(()) => {
-                shared.open.fetch_add(1, Ordering::Relaxed);
-                let shared = shared.clone();
-                let spawned = thread::Builder::new().name("pipe client".into()).spawn({
-                    let shared = shared.clone();
-                    move || {
-                        match serve(&shared, Arc::new(connected)) {
-                            Err(e) if !hung_up(&e) => {
-                                shared.handler.log(&format!("client dropped: {e}"))
-                            }
-                            _ => {}
-                        }
-                        shared.open.fetch_sub(1, Ordering::Relaxed);
-                    }
-                });
-                if spawned.is_err() {
-                    shared.open.fetch_sub(1, Ordering::Relaxed);
+        let connected = Arc::new(std::mem::replace(&mut listening, next));
+        if let Err(e) = accepted {
+            shared.client_log(&format!("accept failed: {e}"));
+            continue;
+        }
+        let Some(slot) = Slot::take(&shared.open, MAX_CONNECTIONS) else {
+            shared.client_log("too many connections");
+            connected.disconnect();
+            continue;
+        };
+        let spawned = thread::Builder::new().name("pipe client".into()).spawn({
+            let shared = shared.clone();
+            let connected = connected.clone();
+            move || {
+                let _slot = slot;
+                match serve(&shared, connected) {
+                    Err(e) if !hung_up(&e) => shared.client_log(&format!("client dropped: {e}")),
+                    _ => {}
                 }
             }
-            Err(e) => shared.handler.log(&format!("accept failed: {e}")),
+        });
+        if spawned.is_err() {
+            connected.disconnect();
         }
     }
 }
 
+/// Reads with an optional deadline for everything read until it is cleared.
 struct Reader {
     pipe: Arc<Pipe>,
-    timeout: u32,
+    deadline: Option<Instant>,
 }
 
 impl Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.pipe.read(buf, self.timeout)
+        let ms = match self.deadline {
+            None => windows_sys::Win32::System::Threading::INFINITE,
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "Hello too slow"));
+                }
+                left.as_millis() as u32
+            }
+        };
+        self.pipe.read(buf, ms)
     }
 }
 
@@ -172,7 +276,7 @@ struct Writer(Arc<Pipe>);
 
 impl Write for Writer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf)
+        self.0.write(buf, WRITE_TIMEOUT_MS)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -196,57 +300,101 @@ fn protocol(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why.to_owned())
 }
 
+/// Counts a session's connections that have not finished `Hello`.
+struct Greeting<'a>(&'a Shared, u32);
+
+impl<'a> Greeting<'a> {
+    fn enter(shared: &'a Shared, session: u32) -> io::Result<Self> {
+        let mut greeting = lock(&shared.greeting);
+        let count = greeting.entry(session).or_default();
+        if *count >= MAX_GREETING {
+            return Err(refused("too many connections waiting for Hello"));
+        }
+        *count += 1;
+        Ok(Self(shared, session))
+    }
+}
+
+impl Drop for Greeting<'_> {
+    fn drop(&mut self) {
+        let mut greeting = lock(&self.0.greeting);
+        if let Some(count) = greeting.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                greeting.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// Sends an error reply if the call ends without one, as when the handler panics.
+struct Reply {
+    queue: SyncSender<ServerMsg>,
+    id: u64,
+    sent: bool,
+}
+
+impl Reply {
+    fn send(mut self, value: Result<serde_json::Value, String>) {
+        self.sent = true;
+        let _ = self.queue.send(ServerMsg::Reply { id: self.id, value });
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        if !self.sent {
+            let value = Err(INTERNAL.into());
+            let _ = self.queue.send(ServerMsg::Reply { id: self.id, value });
+        }
+    }
+}
+
 fn serve(shared: &Arc<Shared>, pipe: Arc<Pipe>) -> io::Result<()> {
-    let _close = Close(pipe.clone());
+    let greeting = Greeting::enter(shared, pipe.client_session()?)?;
     let mut reader = Reader {
         pipe: pipe.clone(),
-        timeout: HELLO_TIMEOUT_MS,
+        deadline: Some(Instant::now() + HELLO_TIMEOUT),
     };
     let (proto, role) = match frame::read(&mut reader, CLIENT_LIMIT)? {
         ClientMsg::Hello { proto, role, .. } => (proto, role),
         _ => return Err(protocol("expected Hello")),
     };
-    reader.timeout = windows_sys::Win32::System::Threading::INFINITE;
+    reader.deadline = None;
+    drop(greeting);
     let peer = identify(&pipe, role)?;
     if proto != PROTO {
         let reply = ServerMsg::Incompatible {
             proto: PROTO,
             version: shared.version.clone(),
         };
+        // Closing the handle, unlike disconnecting, lets the client read this first.
         return frame::write(&mut Writer(pipe), &reply, SERVER_LIMIT);
     }
+    let _close = Disconnect(pipe.clone());
     let (queue, outgoing) = mpsc::sync_channel(QUEUE);
     let id = shared.next.fetch_add(1, Ordering::Relaxed);
     {
-        let mut connections = shared.connections.lock().unwrap();
-        let same = connections
-            .values()
-            .filter(|c| c.peer.session == peer.session && c.peer.role == peer.role)
-            .count();
-        if same >= MAX_PER_ROLE {
-            return Err(refused("too many connections for this session and role"));
-        }
-        let subscription = Subscription::default();
-        connections.insert(
-            id,
-            Connection {
-                peer: peer.clone(),
-                subscription,
-                queue: queue.clone(),
-            },
-        );
+        let mut connections = lock(&shared.connections);
+        admit(connections.values().map(|c| &c.peer), &peer).map_err(refused)?;
+        let connection = Connection {
+            peer: peer.clone(),
+            subscription: Subscription::default(),
+            queue: queue.clone(),
+        };
+        connections.insert(id, connection);
     }
     let _registered = Registered(shared.clone(), id);
-    let _disconnect = Disconnect(pipe.clone());
     {
         let pipe = pipe.clone();
         thread::Builder::new()
             .name("pipe writer".into())
             .spawn(move || {
                 let mut writer = Writer(pipe.clone());
+                let mut buffer = Vec::new();
                 for msg in outgoing {
-                    if frame::write(&mut writer, &msg, SERVER_LIMIT).is_err() {
-                        pipe.cancel();
+                    if frame::write_with(&mut writer, &msg, SERVER_LIMIT, &mut buffer).is_err() {
+                        pipe.disconnect();
                         return;
                     }
                 }
@@ -262,31 +410,32 @@ fn serve(shared: &Arc<Shared>, pipe: Arc<Pipe>) -> io::Result<()> {
     loop {
         match frame::read(&mut reader, CLIENT_LIMIT)? {
             ClientMsg::Call { id, req } => {
+                let reply = Reply {
+                    queue: queue.clone(),
+                    id,
+                    sent: false,
+                };
                 if req.level() > peer.level {
-                    let value = Err(ACCESS_DENIED.into());
-                    let _ = queue.try_send(ServerMsg::Reply { id, value });
-                } else if calls.fetch_add(1, Ordering::AcqRel) >= MAX_CALLS {
-                    calls.fetch_sub(1, Ordering::AcqRel);
-                    let _ = queue.try_send(ServerMsg::Reply {
-                        id,
-                        value: Err(BUSY.into()),
-                    });
-                } else {
-                    let (shared, peer, queue, calls) =
-                        (shared.clone(), peer.clone(), queue.clone(), calls.clone());
-                    thread::Builder::new()
-                        .name("pipe call".into())
-                        .spawn(move || {
-                            let value = dispatch(&*shared.handler, &peer, req);
-                            calls.fetch_sub(1, Ordering::AcqRel);
-                            let _ = queue.send(ServerMsg::Reply { id, value });
-                        })?;
+                    reply.send(Err(ACCESS_DENIED.into()));
+                    continue;
                 }
+                let slots = Slot::take(&calls, MAX_CALLS)
+                    .and_then(|own| Some((own, Slot::take(&shared.calls, MAX_SERVER_CALLS)?)));
+                let Some(slots) = slots else {
+                    reply.send(Err(BUSY.into()));
+                    continue;
+                };
+                let (shared, peer) = (shared.clone(), peer.clone());
+                thread::Builder::new()
+                    .name("pipe call".into())
+                    .spawn(move || {
+                        let _slots = slots;
+                        reply.send(dispatch(&*shared.handler, &peer, req));
+                    })?;
             }
             ClientMsg::Subscribe { depth, hid_log } => {
                 let high = peer.level >= Level::High;
-                let mut connections = shared.connections.lock().unwrap();
-                if let Some(connection) = connections.get_mut(&id) {
+                if let Some(connection) = lock(&shared.connections).get_mut(&id) {
                     connection.subscription = Subscription {
                         depth: depth && high,
                         hid_log: hid_log && high,
@@ -299,34 +448,63 @@ fn serve(shared: &Arc<Shared>, pipe: Arc<Pipe>) -> io::Result<()> {
     }
 }
 
-fn identify(pipe: &Pipe, role: Role) -> io::Result<Peer> {
-    let token = pipe.client_token()?;
-    let session = pipe.client_session()?;
-    if token.session != session {
-        return Err(refused("token session differs from the pipe's"));
+/// The level of a client that connected with `client` from a process whose own token is
+/// `process`. A thread may impersonate another token, even an elevated linked one at
+/// identification level, while writing `Hello`; only a token that matches its process in
+/// logon session, user, session and level is graded.
+fn grade(process: &TokenFacts, client: &TokenFacts, session: u32) -> Result<Level, &'static str> {
+    if client.logon != process.logon || client.sid != process.sid {
+        return Err("client token is not its process's");
     }
-    let level = level(token.rid, token.app_container)
-        .ok_or_else(|| refused("client below Medium or in an AppContainer"))?;
+    if client.session != session || process.session != session {
+        return Err("token session differs from the pipe's");
+    }
+    let refused = "client below Medium or in an AppContainer";
+    let own = level(process.rid, process.app_container).ok_or(refused)?;
+    let used = level(client.rid, client.app_container).ok_or(refused)?;
+    if own != used {
+        return Err("client token is at another level than its process");
+    }
+    Ok(own)
+}
+
+fn identify(pipe: &Pipe, role: Role) -> io::Result<Peer> {
+    let client = pipe.client_token()?;
+    let pid = pipe.client_pid()?;
+    let session = pipe.client_session()?;
+    let process = pipe::process_token(pid)?;
+    let level = grade(&process, &client, session).map_err(refused)?;
     Ok(Peer {
-        pid: pipe.client_pid()?,
+        pid,
         level,
-        sid: token.sid,
+        sid: client.sid,
         session,
         role,
     })
 }
 
-/// Ends the connection's I/O, the writer thread included, when `serve` returns.
-struct Close(Arc<Pipe>);
-
-impl Drop for Close {
-    fn drop(&mut self) {
-        self.0.cancel();
+/// Whether one more connection like `new` fits next to `peers`.
+fn admit<'a>(peers: impl Iterator<Item = &'a Peer>, new: &Peer) -> Result<(), &'static str> {
+    let (mut same, mut medium) = (0, 0);
+    for peer in peers {
+        if (peer.session, peer.level, peer.role) == (new.session, new.level, new.role) {
+            same += 1;
+        }
+        if peer.level == Level::Medium {
+            medium += 1;
+        }
     }
+    if same >= MAX_PER_KIND {
+        return Err("too many connections for this session, level and role");
+    }
+    if new.level == Level::Medium && medium >= MAX_CONNECTIONS - HIGH_RESERVE {
+        return Err("too many Medium connections");
+    }
+    Ok(())
 }
 
-/// The writer thread and calls in flight hold the pipe; this ends the client's connection
-/// without waiting for them.
+/// Ends the client's connection when `serve` returns, without waiting for the writer
+/// thread and calls in flight that still hold the pipe.
 struct Disconnect(Arc<Pipe>);
 
 impl Drop for Disconnect {
@@ -339,6 +517,78 @@ struct Registered(Arc<Shared>, u64);
 
 impl Drop for Registered {
     fn drop(&mut self) {
-        self.0.connections.lock().unwrap().remove(&self.1);
+        lock(&self.0.connections).remove(&self.1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token(rid: u32) -> TokenFacts {
+        TokenFacts {
+            rid,
+            app_container: false,
+            sid: "S-1-5-21-1".into(),
+            session: 1,
+            logon: 7,
+        }
+    }
+
+    #[test]
+    fn client_text_is_escaped_and_cut_for_the_log() {
+        assert_eq!(clean("it's\r\nfake line"), r"it's\r\nfake line");
+        let long = clean(&"x".repeat(LOG_TEXT + 5));
+        assert_eq!(long.chars().count(), LOG_TEXT + 1);
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn client_token_must_match_its_process() {
+        assert_eq!(grade(&token(0x2000), &token(0x2000), 1), Ok(Level::Medium));
+        assert_eq!(grade(&token(0x3000), &token(0x3000), 1), Ok(Level::High));
+        let linked = TokenFacts {
+            logon: 8,
+            ..token(0x3000)
+        };
+        assert!(grade(&token(0x2000), &linked, 1).is_err());
+        assert!(grade(&token(0x2000), &token(0x3000), 1).is_err());
+        assert!(grade(&token(0x3000), &token(0x2000), 1).is_err());
+        let other_user = TokenFacts {
+            sid: "S-1-5-21-2".into(),
+            ..token(0x2000)
+        };
+        assert!(grade(&token(0x2000), &other_user, 1).is_err());
+        assert!(grade(&token(0x2000), &token(0x2000), 2).is_err());
+        assert!(grade(&token(0x1000), &token(0x1000), 1).is_err());
+        let container = TokenFacts {
+            app_container: true,
+            ..token(0x2000)
+        };
+        assert!(grade(&container, &container, 1).is_err());
+    }
+
+    fn peer(session: u32, level: Level, role: Role) -> Peer {
+        Peer {
+            pid: 1,
+            level,
+            sid: String::new(),
+            session,
+            role,
+        }
+    }
+
+    #[test]
+    fn connections_are_limited_per_kind_with_room_for_high() {
+        let four = vec![peer(1, Level::Medium, Role::Tray); 4];
+        assert!(admit(four.iter(), &peer(1, Level::Medium, Role::Tray)).is_err());
+        assert!(admit(four.iter(), &peer(1, Level::High, Role::Tray)).is_ok());
+        assert!(admit(four.iter(), &peer(2, Level::Medium, Role::Tray)).is_ok());
+        assert!(admit(four.iter(), &peer(1, Level::Medium, Role::Window)).is_ok());
+        let crowd: Vec<Peer> = (0..MAX_CONNECTIONS - HIGH_RESERVE)
+            .map(|i| peer(i as u32, Level::Medium, Role::Tray))
+            .collect();
+        assert!(admit(crowd.iter(), &peer(99, Level::Medium, Role::Tray)).is_err());
+        assert!(admit(crowd.iter(), &peer(99, Level::High, Role::Window)).is_ok());
     }
 }

@@ -5,12 +5,13 @@
 mod macros;
 mod client;
 pub mod frame;
+mod notices;
 mod pipe;
 mod server;
 #[cfg(test)]
 mod transport_tests;
 
-pub use client::{Client, Notice, Options, Trust};
+pub use client::{Client, Notice, Notices, Options, Trust};
 pub use pipe::PIPE_SDDL;
 pub use server::{Peer, Server, Subscription};
 
@@ -31,8 +32,19 @@ pub const ACCESS_DENIED: &str = "access denied";
 /// Error text for calls that did not reach the service or lost it midway.
 pub const UNAVAILABLE: &str = "service unavailable";
 
-/// Error text for calls over the per-connection concurrency limit.
+/// Error text for calls over the per-connection or service-wide concurrency limit.
 pub const BUSY: &str = "busy";
+
+/// Error text for calls whose handler failed without an answer, as by panicking.
+pub const INTERNAL: &str = "internal error";
+
+/// Locks `mutex` even if a thread panicked while holding it: one failed connection must
+/// not take the others down.
+pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Role {
@@ -111,6 +123,15 @@ pub enum Event {
     },
 }
 
+impl Event {
+    /// High-rate events that a newer one replaces, such as key depth.
+    pub fn is_stream(&self) -> bool {
+        match self {
+            Event::Activate | Event::Shutdown { .. } => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Helper {
     Focus { blocked: bool },
@@ -124,7 +145,9 @@ pub enum TrayCmd {
 }
 
 api! {
+    /// Answers "pong": the service is there and talks to this client.
     medium fn ping() -> String;
+    /// Returns `text`; for checking that only High clients get through.
     high fn echo_high(text: String) -> String;
 }
 
