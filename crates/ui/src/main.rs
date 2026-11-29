@@ -59,6 +59,11 @@ fn launcher(hidden: bool) -> eframe::Result {
         return window(hidden);
     }
     if let Err(e) = launch::ask_service(hidden) {
+        // A start with Windows goes quietly: nobody clicked anything to be told about.
+        if hidden {
+            eprintln!("easyrazer: {e}");
+            std::process::exit(1);
+        }
         startup_failed(i18n::system_language(&easyrazer_backend::sys::user_locale()), &e);
         std::process::exit(1);
     }
