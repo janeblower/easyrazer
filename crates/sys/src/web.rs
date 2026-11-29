@@ -32,6 +32,16 @@ fn check(ok: windows_sys::core::BOOL) -> io::Result<()> {
 /// Fetches `https://{host}{path}`, following redirects to other HTTPS hosts, and fails
 /// past `limit` bytes.
 pub fn download(host: &str, path: &str, limit: usize) -> io::Result<Vec<u8>> {
+    download_with(host, path, limit, |_, _| {})
+}
+
+/// Like `download`; `progress` gets the bytes read so far and the size the server announced.
+pub fn download_with(
+    host: &str,
+    path: &str,
+    limit: usize,
+    mut progress: impl FnMut(u64, Option<u64>),
+) -> io::Result<Vec<u8>> {
     let request = send(host, path)?;
     let mut status = 0u32;
     let mut size = size_of::<u32>() as u32;
@@ -45,6 +55,10 @@ pub fn download(host: &str, path: &str, limit: usize) -> io::Result<Vec<u8>> {
     if status != STATUS_OK {
         return Err(io::Error::other(format!("HTTP {status}")));
     }
+    let announced = content_length(&request);
+    if announced.is_some_and(|n| n > limit as u64) {
+        return Err(io::Error::other("download is larger than expected"));
+    }
     let mut body = Vec::new();
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
@@ -56,7 +70,22 @@ pub fn download(host: &str, path: &str, limit: usize) -> io::Result<Vec<u8>> {
         if body.len() > limit {
             return Err(io::Error::other("download is larger than expected"));
         }
+        progress(body.len() as u64, announced);
     }
+}
+
+/// The size in the response's `Content-Length`, if it has one.
+fn content_length(request: &Request) -> Option<u64> {
+    let mut text = [0u16; 32];
+    let mut size = size_of_val(&text) as u32;
+    // SAFETY: `request` is open; `text` is writable for `size` bytes.
+    let ok = unsafe {
+        WinHttpQueryHeaders(request.request.0, WINHTTP_QUERY_CONTENT_LENGTH, null(), text.as_mut_ptr().cast(), &mut size, null_mut())
+    };
+    if ok == 0 {
+        return None;
+    }
+    String::from_utf16(&text[..size as usize / 2]).ok()?.trim().parse().ok()
 }
 
 /// Fields drop in order: the request before its connection and session.
