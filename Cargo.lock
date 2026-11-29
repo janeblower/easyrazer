@@ -884,7 +884,6 @@ version = "0.0.0"
 dependencies = [
  "easyrazer-api",
  "easyrazer-backend",
- "razer-core",
  "serde_json",
  "windows-service",
  "windows-sys 0.61.2",

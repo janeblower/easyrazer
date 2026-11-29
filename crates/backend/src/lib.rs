@@ -16,6 +16,7 @@ mod focus;
 pub mod gamepad;
 mod hidout;
 mod profiles;
+pub mod serve;
 pub mod settings;
 mod stored;
 #[allow(unsafe_code)]

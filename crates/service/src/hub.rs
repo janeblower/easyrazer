@@ -20,9 +20,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// How often the pump looks whether it should stop.
 const STOP_POLL: Duration = Duration::from_millis(200);
 
-/// Error text for key input asked from off the console's desktop.
-pub const NOT_LIVE: &str = "key input is shown only on the console's unlocked desktop";
-
 /// Sessions whose desktop is locked, from the service's session notices. `secure` of the
 /// design until the desktop watch of D4 replaces it.
 #[derive(Default)]

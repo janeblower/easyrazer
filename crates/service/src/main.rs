@@ -3,7 +3,6 @@
 #[macro_use]
 mod log;
 mod data;
-mod handler;
 mod hub;
 mod run;
 mod scm;
@@ -23,6 +22,11 @@ fn main() -> ExitCode {
         Some("start") => scm::start(),
         Some("stop") => scm::stop(),
         Some("ping") => ping(),
+        // The elevated helper a console run without administrator rights starts for drivers.
+        Some(action) if action.starts_with("--gamepad-") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            easyrazer_backend::gamepad::driver_helper(action, &args).map_err(std::io::Error::other)
+        }
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);

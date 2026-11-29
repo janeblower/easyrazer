@@ -45,6 +45,19 @@ pub const BUSY: &str = "busy";
 /// Error text for calls whose handler failed without an answer, as by panicking.
 pub const INTERNAL: &str = "internal error";
 
+/// Error text for key input asked from off the console's unlocked desktop.
+pub const NOT_LIVE: &str = "key input is shown only on the console's unlocked desktop";
+
+const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+
+/// Whether the EasyRazer service is installed, running or not.
+pub fn service_installed() -> bool {
+    match pipe::service_pid(SERVICE_NAME) {
+        Ok(_) => true,
+        Err(e) => e.raw_os_error() != Some(ERROR_SERVICE_DOES_NOT_EXIST),
+    }
+}
+
 /// Locks `mutex` even if a thread panicked while holding it: one failed connection must
 /// not take the others down.
 pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {

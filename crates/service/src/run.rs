@@ -1,9 +1,9 @@
 //! The service's life: under the SCM or in a console, serving the pipe until told to stop.
 
 use crate::data;
-use crate::handler::Service;
 use crate::hub::{Live, Pump};
 use easyrazer_api::{PIPE_NAME, SERVICE_NAME, Server};
+use easyrazer_backend::serve::Service;
 use easyrazer_backend::{Backend, device, settings};
 use std::ffi::OsString;
 use std::io;
@@ -122,10 +122,12 @@ fn serve(
         error!("cannot start the engine: {e}");
     })?;
     let live = Arc::new(Live::default());
-    let service = Arc::new(Service {
-        backend: backend.clone(),
-        live: live.clone(),
-    });
+    let sees = live.clone();
+    let service = Arc::new(Service::new(
+        backend.clone(),
+        Box::new(move |peer| sees.sees_input(peer)),
+        |line| info!("{line}"),
+    ));
     let mut running = Some(running);
     let server = loop {
         match Server::start(PIPE_NAME, VERSION, service.clone()) {

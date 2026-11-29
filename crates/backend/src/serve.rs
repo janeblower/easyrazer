@@ -1,14 +1,14 @@
-//! The service's side of every request: the backend, as the window used to call it in-process.
+//! Every request served by the backend: by the service for its clients, or in the window's
+//! own process when no service is installed.
 
-use crate::hub::{Live, NOT_LIVE};
+use crate::{Backend, api};
 use easyrazer_api::dto::{
     Actuation, AppSettings, DevKey, DeviceInfo, DevicesView, Edits, HypershiftEdits, ImportView,
     KeyPath, LightingState, MacroState, ProfilesView, Status, WriteResult,
 };
 use easyrazer_api::gamepad::{Config, DriverStatus, Input};
 use easyrazer_api::settings::{CloseAction, DevPanel, DevTraffic, DevWindow};
-use easyrazer_api::{Handler, Peer};
-use easyrazer_backend::{Backend, api};
+use easyrazer_api::{Handler, NOT_LIVE, Peer};
 use razer_core::binding::Action;
 use razer_core::lighting::Look;
 use razer_core::logged::Entry;
@@ -16,21 +16,26 @@ use razer_core::macros;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+type SeesInput = Box<dyn Fn(&Peer) -> bool + Send + Sync>;
+
 pub struct Service {
-    pub backend: Arc<Backend>,
-    pub live: Arc<Live>,
+    backend: Arc<Backend>,
+    sees_input: SeesInput,
+    log: fn(&str),
 }
 
 type R<T> = Result<T, String>;
 
 impl Service {
-    /// Key input goes only where it is seen on the console's unlocked desktop.
+    /// `sees_input` tells whether a client may see what is typed now; `log` takes the
+    /// server's lines about its connections.
+    pub fn new(backend: Arc<Backend>, sees_input: SeesInput, log: fn(&str)) -> Self {
+        Self { backend, sees_input, log }
+    }
+
+    /// Key input goes only where it is seen.
     fn live(&self, peer: &Peer) -> R<()> {
-        if self.live.sees_input(peer) {
-            Ok(())
-        } else {
-            Err(NOT_LIVE.into())
-        }
+        if (self.sees_input)(peer) { Ok(()) } else { Err(NOT_LIVE.into()) }
     }
 }
 
@@ -312,6 +317,6 @@ impl Handler for Service {
     }
 
     fn log(&self, line: &str) {
-        info!("{line}");
+        (self.log)(line);
     }
 }
