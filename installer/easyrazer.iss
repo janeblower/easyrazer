@@ -1,0 +1,185 @@
+; Inno Setup 6. Build: iscc /DArch=x64|arm64 /DSrc=<dir with the exes and LICENSES.txt>
+; [/DAppVersion=1.2.3] [/DOut=<dir>] installer\easyrazer.iss
+
+#ifndef Arch
+  #define Arch "x64"
+#endif
+#ifndef Src
+  #error Src: the directory with easyrazer.exe, easyrazer-service.exe, easyrazer-tray.exe and LICENSES.txt
+#endif
+#ifndef AppVersion
+  #define AppVersion "0.0.0"
+#endif
+#ifndef Out
+  #define Out "."
+#endif
+
+#define ServiceName "EasyRazer"
+
+[Setup]
+AppId={{2D71F472-E36D-4781-AA36-D6979C688DFF}
+AppName=EasyRazer
+AppVersion={#AppVersion}
+AppPublisher=janeblower
+AppPublisherURL=https://github.com/janeblower/easyrazer
+AppSupportURL=https://github.com/janeblower/easyrazer/issues
+VersionInfoVersion=0.0.0.0
+PrivilegesRequired=admin
+#if Arch == "arm64"
+ArchitecturesAllowed=arm64
+ArchitecturesInstallIn64BitMode=arm64
+#else
+ArchitecturesAllowed=x64os
+ArchitecturesInstallIn64BitMode=x64os
+#endif
+; The service runs from here as SYSTEM, so the path stays closed to the user's writes
+; and is not a choice.
+DefaultDirName={autopf}\EasyRazer
+UsePreviousAppDir=no
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+; Stopping is done in PrepareToInstall: Restart Manager would stop the service on its own terms.
+CloseApplications=no
+RestartApplications=no
+; The mutex of the portable EasyRazer: Setup asks to close it from the tray, which a kill
+; would not do for the keyboard left in driver mode.
+AppMutex=EasyRazer.Instance
+OutputDir={#Out}
+OutputBaseFilename=EasyRazer-setup-{#Arch}
+Compression=lzma2/ultra64
+SolidCompression=yes
+WizardStyle=modern
+UninstallDisplayIcon={app}\easyrazer.exe
+UninstallDisplayName=EasyRazer
+
+[Languages]
+Name: "en"; MessagesFile: "compiler:Default.isl"
+Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
+
+[CustomMessages]
+en.ServiceFailed=The EasyRazer service could not be set up (%1).
+en.DriversFailed=The hidshim drivers could not be installed (%1). EasyRazer works without them, and the drivers can be installed from its window.
+en.StartFailed=The EasyRazer service did not start (%1). It starts with Windows.
+en.KeepSettings=Delete the settings and profiles of EasyRazer as well?
+ru.ServiceFailed=Не удалось настроить службу EasyRazer (%1).
+ru.DriversFailed=Не удалось установить драйверы hidshim (%1). EasyRazer работает и без них, драйверы можно установить из его окна.
+ru.StartFailed=Служба EasyRazer не запустилась (%1). Она запустится вместе с Windows.
+ru.KeepSettings=Удалить также настройки и профили EasyRazer?
+
+[Files]
+Source: "{#Src}\easyrazer.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Src}\easyrazer-service.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Src}\easyrazer-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Src}\LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourcePath}\..\LICENSE"; DestName: "LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\EasyRazer"; Filename: "{app}\easyrazer.exe"
+
+[Run]
+Filename: "{app}\easyrazer.exe"; Description: "{cm:LaunchProgram,EasyRazer}"; Flags: postinstall nowait runasoriginaluser skipifsilent
+
+[Code]
+const
+  ServiceName = '{#ServiceName}';
+
+function Tool(const Exe, Params: String): Integer;
+var
+  Code: Integer;
+begin
+  if not Exec(Exe, Params, '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Code := -1;
+  Result := Code;
+end;
+
+function ServiceTool(const Params: String): Integer;
+begin
+  Result := Tool(ExpandConstant('{app}\easyrazer-service.exe'), Params);
+end;
+
+function ServiceExists: Boolean;
+begin
+  Result := Tool(ExpandConstant('{sys}\sc.exe'), 'query ' + ServiceName) <> 1060;
+end;
+
+{ The service's own stop sends the helpers Quit; the windows and a helper that outlived it
+  hold the exes, and hold no keyboard once the service is gone. }
+procedure StopEverything;
+var
+  I: Integer;
+begin
+  if ServiceExists then
+  begin
+    Tool(ExpandConstant('{sys}\sc.exe'), 'stop ' + ServiceName);
+    for I := 1 to 60 do
+    begin
+      if Tool(ExpandConstant('{cmd}'), '/c ""' + ExpandConstant('{sys}\sc.exe') + '" query ' + ServiceName + ' | find "STOPPED""') = 0 then
+        Break;
+      Sleep(500);
+    end;
+  end;
+  Tool(ExpandConstant('{sys}\taskkill.exe'), '/F /IM easyrazer-tray.exe');
+  Tool(ExpandConstant('{sys}\taskkill.exe'), '/F /IM easyrazer.exe');
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopEverything;
+  Result := '';
+end;
+
+function Failed(const Message, What: String; Code: Integer): Boolean;
+begin
+  Result := Code <> 0;
+  if Result then
+    SuppressibleMsgBox(FmtMessage(CustomMessage(Message), [What + ' ' + IntToStr(Code)]), mbError, MB_OK, IDOK);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Code: Integer;
+begin
+  if CurStep <> ssPostInstall then
+    Exit;
+  Code := ServiceTool('install');
+  if Failed('ServiceFailed', 'install', Code) then
+    RaiseException('easyrazer-service install failed: ' + IntToStr(Code));
+  Failed('DriversFailed', 'drivers install', ServiceTool('drivers install'));
+  Failed('StartFailed', 'start', ServiceTool('start'));
+end;
+
+function HidshimInstalled: Boolean;
+begin
+  Result := RegKeyExists(HKLM, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\hidshim');
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Found: TFindRec;
+  Root: String;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    ServiceTool('uninstall');
+    Tool(ExpandConstant('{sys}\taskkill.exe'), '/F /IM easyrazer-tray.exe');
+    Tool(ExpandConstant('{sys}\taskkill.exe'), '/F /IM easyrazer.exe');
+    { The hidshim program, if it is installed too, keeps its drivers. }
+    if not HidshimInstalled then
+      ServiceTool('drivers uninstall');
+  end;
+  if (CurUninstallStep = usPostUninstall) and not UninstallSilent then
+    if SuppressibleMsgBox(CustomMessage('KeepSettings'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then
+    begin
+      Root := ExpandConstant('{commonappdata}\');
+      { The service sets a tampered directory aside under a sibling name. }
+      if FindFirst(Root + 'EasyRazer*', Found) then
+      try
+        repeat
+          if Found.Attributes and FILE_ATTRIBUTE_DIRECTORY <> 0 then
+            DelTree(Root + Found.Name, True, True, True);
+        until not FindNext(Found);
+      finally
+        FindClose(Found);
+      end;
+    end;
+end;

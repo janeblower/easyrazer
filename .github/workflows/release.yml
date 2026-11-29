@@ -28,12 +28,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NOTES: >-
-            `EasyRazer.exe` is the build for most PCs (x64, with the virtual gamepad).
-            `EasyRazer-x64-no-gamepad.exe` leaves out the gamepad and its hidshim driver.
-            `EasyRazer-arm64.exe` is for Windows on ARM and needs the OpenCL, OpenGL and Vulkan
-            Compatibility Pack from the Microsoft Store.
-            `EasyRazer-arm64-gamepad-experimental.exe` adds the gamepad on ARM; its driver
-            has not been tested on hardware yet.
+            `EasyRazer-setup-x64.exe` installs EasyRazer for most PCs: the service, the hidshim
+            drivers and the window, under one administrator prompt.
+            `EasyRazer-setup-arm64.exe` is for Windows on ARM; its drivers have not been tested on
+            hardware yet, and the window needs the OpenCL, OpenGL and Vulkan Compatibility Pack
+            from the Microsoft Store.
         run: |
           cd dist
           if [ "$GITHUB_REF_TYPE" = tag ]; then

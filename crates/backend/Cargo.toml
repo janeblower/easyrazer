@@ -4,10 +4,11 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 
-# The hidshim-drivers.zip of the hidshim tag below, which CI builds into the service:
+# The hidshim-drivers.zip and hidshim-drivers-arm64.zip of the hidshim tag below, which CI builds into the service:
 # bump together with the tag.
 [package.metadata.hidshim]
 drivers-sha256 = "8781171b1d845c1349b9314dd9e4cbd906ac62e2cc324429427351d633acc28d"
+drivers-arm64-sha256 = "8b3797df755b0faf595acf0389d383ea698307bd0b04389b2160f35eecfa2f14"
 
 [dependencies]
 easyrazer-api = { path = "../api" }

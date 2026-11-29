@@ -22,22 +22,12 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked --no-default-features --features easyrazer-ui/glow
       - run: cargo test --workspace --locked
       - run: cargo test --locked -p easyrazer-backend -p easyrazer-ui --no-default-features --features easyrazer-ui/glow
-      # The service builds in the hidshim drivers of its hidshim tag, checked against the
-      # checksum kept beside the tag, not against one from the same release.
+      # The service builds in the hidshim drivers of its hidshim tag.
       - name: hidshim drivers
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          manifest=crates/backend/Cargo.toml
-          tag=$(sed -n 's/^hidshim = .*tag = "\([^"]*\)".*/\1/p' "$manifest")
-          sum=$(sed -n 's/^drivers-sha256 = "\([0-9a-f]\{64\}\)"$/\1/p' "$manifest")
-          test -n "$tag" && test -n "$sum"
-          dir="$RUNNER_TEMP/hidshim"
-          gh release download "$tag" --repo janeblower/hidshim --pattern hidshim-drivers.zip --dir "$dir"
-          echo "$sum  $dir/hidshim-drivers.zip" | sha256sum -c -
-          unzip -q "$dir/hidshim-drivers.zip" -d "$dir/drivers"
-          echo "HIDSHIM_DRIVER_DIR=$dir/drivers" >> "$GITHUB_ENV"
+        run: .github/scripts/hidshim-drivers.sh hidshim-drivers.zip drivers-sha256
       - run: cargo clippy -p easyrazer-service --features drivers --all-targets --locked
       - run: cargo run --locked -p easyrazer-licenses -- LICENSES.txt
       - uses: actions/upload-artifact@v7
@@ -45,25 +35,21 @@ jobs:
           name: licenses
           path: LICENSES.txt
 
-  build:
+  installer:
     needs: check
     runs-on: windows-latest
     strategy:
       matrix:
         include:
-          - asset: EasyRazer.exe
+          - arch: x64
             target: x86_64-pc-windows-msvc
-            features: ""
-          - asset: EasyRazer-x64-no-gamepad.exe
-            target: x86_64-pc-windows-msvc
-            features: --no-default-features --features glow
-          - asset: EasyRazer-arm64.exe
+            zip: hidshim-drivers.zip
+            sum: drivers-sha256
+          # Experimental until the ARM64 hidshim drivers have run on hardware.
+          - arch: arm64
             target: aarch64-pc-windows-msvc
-            features: --no-default-features --features glow
-          # Experimental until the ARM64 hidshim driver has run on hardware.
-          - asset: EasyRazer-arm64-gamepad-experimental.exe
-            target: aarch64-pc-windows-msvc
-            features: ""
+            zip: hidshim-drivers-arm64.zip
+            sum: drivers-arm64-sha256
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -71,21 +57,41 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.asset }}
+          key: ${{ matrix.arch }}
       - uses: actions/download-artifact@v8
         with:
           name: licenses
+      - name: hidshim drivers
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/hidshim-drivers.sh ${{ matrix.zip }} ${{ matrix.sum }}
 
       # Windows file version must be numeric, so nightlies keep the Cargo.toml placeholder.
-      - run: |
+      - name: Build
+        shell: bash
+        run: |
           export EASYRAZER_LICENSES="$PWD/LICENSES.txt"
+          version=nightly
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             export EASYRAZER_VERSION="$GITHUB_REF_NAME"
+            version="$GITHUB_REF_NAME"
           fi
-          cargo build --release --locked -p easyrazer-ui --target ${{ matrix.target }} ${{ matrix.features }}
-          mv target/${{ matrix.target }}/release/easyrazer.exe "${{ matrix.asset }}"
-        shell: bash
+          cargo build --release --locked --target ${{ matrix.target }} -p easyrazer-ui -p easyrazer-tray
+          cargo build --release --locked --target ${{ matrix.target }} -p easyrazer-service --features drivers
+          mkdir stage
+          cp target/${{ matrix.target }}/release/{easyrazer,easyrazer-tray,easyrazer-service}.exe LICENSES.txt stage/
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --version=6.7.4 -y --no-progress
+          }
+          & $iscc /Qp "/DArch=${{ matrix.arch }}" "/DSrc=$PWD\stage" "/DAppVersion=$env:VERSION" "/DOut=$PWD" installer\easyrazer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.asset }}
-          path: ${{ matrix.asset }}
+          name: EasyRazer-setup-${{ matrix.arch }}.exe
+          path: EasyRazer-setup-${{ matrix.arch }}.exe
