@@ -2,7 +2,6 @@
 
 use easyrazer_api::Api;
 use easyrazer_api::dto::LegacySummary;
-use easyrazer_backend::settings::CloseAction;
 use egui::RichText;
 
 use crate::app::App;
@@ -13,9 +12,6 @@ use crate::widgets::{self, Answer};
 use crate::{about, changes, theme};
 
 pub enum Dialog {
-    Close { remember: bool },
-    /// Edits not applied would go with the window.
-    Hiding,
     ConfirmWrite { dont_ask: bool },
     /// Bindings Apply would send name macros the keyboard's flash lacks.
     WriteMacros { ids: Vec<u16>, then: Done },
@@ -24,7 +20,6 @@ pub enum Dialog {
     Forget(String),
     /// Loading another profile or keyboard drops the edits.
     Switch(Box<dyn FnOnce(&mut App) + Send>),
-    Autostart,
     /// The settings of EasyRazer before the service are there to take over: `text` as read once,
     /// so what is brought over is what the summary counted.
     Legacy { text: String, summary: LegacySummary, macros: bool },
@@ -45,47 +40,6 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 fn ask(app: &mut App, ctx: &egui::Context, d: Dialog) -> Option<Dialog> {
     let t = |k: &str| app.t(k);
     match d {
-        Dialog::Close { mut remember } => {
-            let unapplied = changes::has_unapplied(app);
-            let (text, lost, dont, exit, tray) = (t("dialogs.close.text"), t("dialogs.close.unapplied"), t("common.dontAsk"), t("dialogs.close.exit"), t("dialogs.close.tray"));
-            let a = widgets::modal(
-                ctx,
-                "close",
-                &t("dialogs.close.title"),
-                |ui| {
-                    widgets::para(ui, &text);
-                    if unapplied {
-                        widgets::para(ui, &lost);
-                    }
-                    ui.checkbox(&mut remember, RichText::new(dont).color(theme::MUTED));
-                },
-                |ui| {
-                    if widgets::primary(ui, &tray, true).clicked() {
-                        return Some(CloseAction::Tray);
-                    }
-                    ui.button(&exit).clicked().then_some(CloseAction::Exit)
-                },
-            );
-            match a {
-                Answer::Open => return Some(Dialog::Close { remember }),
-                Answer::Cancel => {}
-                Answer::Pick(action) => {
-                    // The choice still applies this session even if it could not be saved.
-                    if remember && let Err(e) = app.jobs.service().set_close_action(action) {
-                        app.show_error(e);
-                    }
-                    if action == CloseAction::Tray { app.hide(ctx) } else { app.quit(ctx) }
-                }
-            }
-        }
-        Dialog::Hiding => {
-            let (text, cancel, tray) = (t("dialogs.close.unapplied"), t("profiles.cancel"), t("dialogs.close.tray"));
-            match widgets::modal(ctx, "hiding", &t("dialogs.close.title"), |ui| widgets::para(ui, &text), |ui| yes_no(ui, &tray, &cancel)) {
-                Answer::Open => return Some(Dialog::Hiding),
-                Answer::Pick(true) => app.hide(ctx),
-                _ => {}
-            }
-        }
         Dialog::ConfirmWrite { mut dont_ask } => {
             let (text, dont, yes, no) = (t("dialogs.write.text"), t("common.dontAsk"), t("dialogs.write.yes"), t("dialogs.write.no"));
             let a = widgets::modal(
@@ -164,20 +118,6 @@ fn ask(app: &mut App, ctx: &egui::Context, d: Dialog) -> Option<Dialog> {
                     op(app);
                 }
                 _ => {}
-            }
-        }
-        Dialog::Autostart => {
-            let (text, yes, no) = (t("dialogs.autostart.text"), t("dialogs.autostart.yes"), t("dialogs.autostart.no"));
-            match widgets::modal(ctx, "autostart", &t("dialogs.autostart.title"), |ui| widgets::para(ui, &text), |ui| yes_no(ui, &yes, &no)) {
-                Answer::Open => return Some(Dialog::Autostart),
-                Answer::Pick(on) => {
-                    // Any answer is final; a failed registry write leaves the question open.
-                    let answered = if on { app.set_autostart(true) } else { Ok(()) };
-                    if let Err(e) = answered.and_then(|()| app.jobs.service().autostart_offered()) {
-                        app.show_error(e);
-                    }
-                }
-                Answer::Cancel => {}
             }
         }
         Dialog::Legacy { text: old, summary, mut macros } => {

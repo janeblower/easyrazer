@@ -23,7 +23,7 @@ pub fn file() -> Option<PathBuf> {
 /// Offers the old settings if this user has them and the service still takes them. A user
 /// without them leaves the question open for another user who has.
 pub fn check(app: &mut App) {
-    if !app.jobs.service().remote() || ASKED.load(Ordering::Relaxed) || !file().is_some_and(|f| f.is_file()) {
+    if ASKED.load(Ordering::Relaxed) || !file().is_some_and(|f| f.is_file()) {
         return;
     }
     let Some(path) = file() else { return };

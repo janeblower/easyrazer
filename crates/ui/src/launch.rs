@@ -1,14 +1,13 @@
-//! What a start of `easyrazer.exe` is for. The shortcut starts the launcher: with the service
-//! installed it asks the service to open the window at High in this session and exits; without
-//! it, the window runs here, as before the service.
+//! What a start of `easyrazer.exe` is for. The shortcut starts the launcher: it asks the service to open the window at High in this session and exits.
 
 use easyrazer_api::{Api, Client, Options, PIPE_NAME, Role, Trust};
-use easyrazer_backend::{autostart, sys};
+use easyrazer_backend::sys;
 
 use crate::helper::Job;
 use crate::text::VERSION;
 
 const WINDOW: &str = "--window";
+const TRAY_ARG: &str = "--tray";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -23,7 +22,7 @@ pub fn mode(args: &[String]) -> Mode {
     if let Some(job) = Job::parse(args) {
         return Mode::Helper(job);
     }
-    let hidden = args.iter().any(|a| a == autostart::TRAY_ARG);
+    let hidden = args.iter().any(|a| a == TRAY_ARG);
     if args.iter().any(|a| a == WINDOW) { Mode::Window { hidden } } else { Mode::Launcher { hidden } }
 }
 

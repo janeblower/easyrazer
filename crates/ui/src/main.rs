@@ -9,7 +9,6 @@ mod dialogs;
 mod gamepad;
 mod helper;
 mod icons;
-mod instance;
 mod jobs;
 mod keypath;
 mod keys;
@@ -23,7 +22,6 @@ mod shell;
 mod status;
 mod text;
 mod theme;
-mod tray;
 mod updates;
 mod widgets;
 
@@ -40,23 +38,27 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match launch::mode(&args) {
         Mode::Helper(job) => std::process::exit(helper::run(job)),
-        Mode::Window { hidden } if launch::high() => {
+        Mode::Window { .. } if launch::high() => {
             // Nothing a Medium process can write may load into the High window.
             let _ = easyrazer_backend::sys::safe_dll_search();
             // COM would load a class Medium registered in HKCU over the system's.
             if let Err(e) = easyrazer_backend::sys::refuse_classes(&[easyrazer_backend::sys::TASKBAR_LIST]) {
                 eprintln!("easyrazer: cannot refuse COM classes: {e}");
             }
-            window(hidden)
+            window()
         }
         Mode::Window { hidden } | Mode::Launcher { hidden } => launcher(hidden),
     }
 }
 
-/// With the service installed, the window is the service's to open; without it, it runs here.
+/// The window is the service's to open; only a debug build runs it here, against a console service.
 fn launcher(hidden: bool) -> eframe::Result {
     if !easyrazer_api::service_installed() {
-        return window(hidden);
+        if service::console() {
+            return window();
+        }
+        startup_failed(i18n::system_language(&easyrazer_backend::sys::user_locale()), "the EasyRazer service is not installed: run the installer");
+        std::process::exit(1);
     }
     if let Err(e) = launch::ask_service(hidden) {
         // A start with Windows goes quietly: nobody clicked anything to be told about.
@@ -70,14 +72,7 @@ fn launcher(hidden: bool) -> eframe::Result {
     Ok(())
 }
 
-fn window(hidden: bool) -> eframe::Result {
-    // The service keeps one window per session; without it, this process does.
-    let instance = if easyrazer_api::service_installed() {
-        None
-    } else {
-        let Some(instance) = instance::acquire() else { return Ok(()) };
-        Some(instance)
-    };
+fn window() -> eframe::Result {
     let (service, events) = match service::connect() {
         Ok(connected) => connected,
         Err(e) => {
@@ -85,26 +80,20 @@ fn window(hidden: bool) -> eframe::Result {
             std::process::exit(1);
         }
     };
-    let remote = service.remote();
     let service = Arc::new(service);
     let lang = service.app_settings().ok().and_then(|s| s.language).unwrap_or_else(|| "en".into());
-    // Without a tray of its own, a hidden window could not be brought back.
-    let shown = !hidden || remote;
     let icon = eframe::icon_data::from_png_bytes(ICON).expect("bundled icon");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("EasyRazer")
             .with_inner_size([1153.0, 923.0])
             .with_min_inner_size([1153.0, 923.0])
-            .with_icon(icon.clone())
-            .with_visible(shown)
+            .with_icon(icon)
             // A drop hands the window objects from another process, through proxies COM
             // also looks up in HKCU; nothing in the window takes drops anyway.
             .with_drag_and_drop(false),
         ..Default::default()
     };
-    let shutdown = service.clone();
-    let tray_lang = lang.clone();
     let started = Arc::new(AtomicBool::new(false));
     let created = started.clone();
     // eframe panics, not errs, when OpenGL has no usable configuration.
@@ -114,15 +103,9 @@ fn window(hidden: bool) -> eframe::Result {
         Box::new(move |cc| {
             created.store(true, Ordering::Relaxed);
             theme::install(&cc.egui_ctx);
-            // The service has its own tray helper; the window has the tray only without one.
-            let tray = if remote { None } else { Some(tray::Tray::new(&icon, &tray_lang, &cc.egui_ctx).map_err(|e| e.to_string())?) };
-            if let Some(instance) = instance {
-                instance.on_activate(cc.egui_ctx.clone());
-            }
-            Ok(Box::new(app::App::new(service, events, tray, &cc.egui_ctx, shown)))
+            Ok(Box::new(app::App::new(service, events, &cc.egui_ctx)))
         }),
     )));
-    shutdown.shutdown();
     let opened = started.load(Ordering::Relaxed);
     match run {
         Ok(Err(e)) if !opened => {
