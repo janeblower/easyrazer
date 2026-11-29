@@ -191,7 +191,7 @@ impl App {
         };
         // The tray and backend messages follow the stored language.
         if settings.language.is_none() {
-            let _ = b.set_language(i18n::system_language(&easyrazer_backend::sys::user_locale()).to_string());
+            let _ = b.set_language(i18n::system_language(&easyrazer_sys::user_locale()).to_string());
         }
         self.lang = service_lang(&b);
         if let Ok(info) = b.tray_info() {

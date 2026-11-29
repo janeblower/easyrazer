@@ -3,7 +3,7 @@
 use easyrazer_api::Api;
 use std::time::Instant;
 
-use easyrazer_backend::device::MacroState;
+use easyrazer_api::dto::MacroState;
 use egui::{RichText, Ui};
 use razer_core::binding::Mouse;
 use razer_core::macros::Event;

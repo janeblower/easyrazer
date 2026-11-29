@@ -1,7 +1,7 @@
 //! The gamepad section of the Keys tab: the driver notice, the controller and the editor of
 //! the picked control.
 
-use easyrazer_backend::gamepad::Config;
+use easyrazer_api::gamepad::Config;
 use egui::{RichText, Stroke, Ui};
 
 use super::model::{self, BINDINGS};

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use egui::{RichText, Ui};
 use razer_core::logged::Entry;
-use easyrazer_backend::settings::DEV_RECENT_MAX;
+use easyrazer_api::settings::DEV_RECENT_MAX;
 use razer_core::registry::{CommandInfo, Flash};
 
 use super::{hex, is_error};

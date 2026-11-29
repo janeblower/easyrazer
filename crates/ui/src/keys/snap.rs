@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use easyrazer_backend::settings::SnapTap;
+use easyrazer_api::settings::SnapTap;
 use egui::Color32;
 use razer_core::rapid::{SnapGroup, SnapRule};
 

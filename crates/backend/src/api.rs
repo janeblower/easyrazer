@@ -15,7 +15,6 @@ use razer_core::lighting::Look;
 use razer_core::logged::Entry;
 use razer_core::macros;
 use razer_core::rapid::Output;
-use serde::Deserialize;
 
 pub use easyrazer_api::Event;
 pub use easyrazer_api::dto::{Actuation, AppSettings, ApplyResult, BindResult, Edits, ImportView, KeyPath, KeyPathWhy, LegacySummary, TrayInfo, WriteResult};
@@ -75,38 +74,6 @@ impl From<Written> for WriteResult {
         Self { results, unsaved: w.unsaved, bindings, unsaved_bindings: w.unsaved_bindings, hypershift: w.hypershift }
     }
 }
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Link {
-    Repo,
-    License,
-    LatestRelease,
-    /// OpenGL on Windows on ARM comes from this Store package.
-    GlCompatibilityPack,
-}
-
-/// Opens the Dynamic Lighting page of Windows Settings, where it can be switched per device.
-pub fn open_dynamic_lighting_settings() -> Result<(), String> {
-    open::that_detached("ms-settings:personalization-lighting").map_err(|e| e.to_string())
-}
-
-/// Opens a project page; the URLs are fixed so the UI cannot open other targets.
-pub fn open_link(link: Link) -> Result<(), String> {
-    open::that_detached(match link {
-        Link::Repo => "https://github.com/janeblower/easyrazer",
-        Link::License => "https://github.com/janeblower/easyrazer/blob/master/LICENSE",
-        Link::LatestRelease => "https://github.com/janeblower/easyrazer/releases/latest",
-        Link::GlCompatibilityPack => "https://apps.microsoft.com/detail/9nqpsl29bfff",
-    })
-    .map_err(|e| e.to_string())
-}
-
-/// The tag of the latest release on GitHub.
-pub fn latest_release() -> Result<String, String> {
-    crate::updates::latest()
-}
-
 
 /// How keys go out while driver mode runs; none while it does not.
 pub fn key_path() -> Option<KeyPath> {

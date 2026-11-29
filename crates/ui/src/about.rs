@@ -1,6 +1,6 @@
 //! Who made the app, under which license, and where its source lives.
 
-use easyrazer_backend::api::Link;
+use easyrazer_sys::links::Link;
 use egui::RichText;
 
 use crate::app::App;

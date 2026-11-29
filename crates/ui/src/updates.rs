@@ -2,8 +2,8 @@
 
 use std::time::{Duration, Instant};
 
-use easyrazer_backend::api::{self, Link};
-use easyrazer_backend::updates;
+use easyrazer_sys::links::Link;
+use easyrazer_sys::updates;
 use egui::{RichText, Stroke, Ui};
 
 use crate::app::App;
@@ -64,7 +64,7 @@ pub fn check(app: &mut App) {
     }
     app.updates.checking = true;
     app.jobs.run(
-        |_| api::latest_release(),
+        |_| updates::latest(),
         |app, release| {
             let u = &mut app.updates;
             u.checking = false;

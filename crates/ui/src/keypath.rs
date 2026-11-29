@@ -1,7 +1,7 @@
 //! How the typed keys reach Windows, as the Settings tab says it.
 
-use easyrazer_backend::api::{KeyPath, KeyPathWhy};
-use easyrazer_backend::gamepad::KeyboardDriver;
+use easyrazer_api::dto::{KeyPath, KeyPathWhy};
+use easyrazer_api::gamepad::KeyboardDriver;
 
 /// What the Settings tab shows for the way keys go out.
 #[derive(Debug, PartialEq, Eq)]
