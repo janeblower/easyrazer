@@ -30,11 +30,7 @@ pub fn init(dir: Option<&Path>, console: bool) {
     sink.dir = dir.map(Path::to_path_buf);
     sink.console = console;
     sink.file = None;
-    if let Some(dir) = &sink.dir {
-        let path = file(dir, 0);
-        sink.size = fs::metadata(&path).map_or(0, |m| m.len());
-        sink.file = OpenOptions::new().create(true).append(true).open(path).ok();
-    }
+    sink.open();
 }
 
 fn file(dir: &Path, index: usize) -> PathBuf {
@@ -44,9 +40,40 @@ fn file(dir: &Path, index: usize) -> PathBuf {
     }
 }
 
-fn rotate(dir: &Path) {
-    for index in (1..KEEP).rev() {
-        let _ = fs::rename(file(dir, index - 1), file(dir, index));
+impl Sink {
+    /// Opens the current file unless it is open; retried on every write until it works.
+    fn open(&mut self) {
+        let Some(dir) = &self.dir else { return };
+        if self.file.is_some() {
+            return;
+        }
+        let path = file(dir, 0);
+        self.file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok();
+        self.size = fs::metadata(&path).map_or(0, |m| m.len());
+    }
+
+    /// Shifts the files by one. If the current file stays put because a rename failed, it
+    /// is emptied instead, so the log never grows past its limit.
+    fn rotate(&mut self) {
+        let Some(dir) = self.dir.clone() else { return };
+        self.file = None;
+        for index in (1..KEEP).rev() {
+            let _ = fs::rename(file(&dir, index - 1), file(&dir, index));
+        }
+        let current = file(&dir, 0);
+        if current.exists() {
+            self.file = OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&current)
+                .ok();
+            self.size = 0;
+        }
+        self.open();
     }
 }
 
@@ -57,16 +84,9 @@ pub fn write(level: &str, message: &str) {
     if sink.console {
         eprint!("{line}");
     }
-    let Some(dir) = sink.dir.clone() else { return };
+    sink.open();
     if sink.size + line.len() as u64 > LIMIT {
-        sink.file = None;
-        rotate(&dir);
-        sink.size = 0;
-        sink.file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(file(&dir, 0))
-            .ok();
+        sink.rotate();
     }
     if let Some(file) = &mut sink.file
         && file.write_all(line.as_bytes()).is_ok()
@@ -110,5 +130,16 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(names, ["service.1.log", "service.2.log", "service.log"]);
         assert!(sizes.iter().all(|&s| s <= LIMIT), "{sizes:?}");
+
+        // Shares the global sink with the part above, so it runs in the same test.
+        fs::create_dir_all(dir.join("service.1.log").join("blocker")).unwrap();
+        init(Some(&dir), false);
+        for _ in 0..40 {
+            write("INFO", &chunk);
+        }
+        init(None, false);
+        let size = fs::metadata(dir.join("service.log")).unwrap().len();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(size <= LIMIT, "{size}");
     }
 }

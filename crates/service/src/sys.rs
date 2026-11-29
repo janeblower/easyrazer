@@ -31,7 +31,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_ProgramData, FOLDERID_ProgramFiles, SHGetKnownFolderPath,
+};
 
 const SYSTEM: &str = "S-1-5-18";
 const ADMINISTRATORS: &str = "S-1-5-32-544";
@@ -61,9 +63,18 @@ fn win32(code: u32) -> io::Result<()> {
 }
 
 pub fn program_data() -> io::Result<PathBuf> {
+    known_folder(&FOLDERID_ProgramData)
+}
+
+/// Program Files of the native architecture, where the installer puts EasyRazer.
+pub fn program_files() -> io::Result<PathBuf> {
+    known_folder(&FOLDERID_ProgramFiles)
+}
+
+fn known_folder(id: &windows_sys::core::GUID) -> io::Result<PathBuf> {
     let mut path = ptr::null_mut();
     // SAFETY: the folder ID is a static GUID; `path` is writable.
-    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, ptr::null_mut(), &mut path) };
+    let hr = unsafe { SHGetKnownFolderPath(id, 0, ptr::null_mut(), &mut path) };
     let result = if hr < 0 {
         Err(io::Error::from_raw_os_error(hr))
     } else {

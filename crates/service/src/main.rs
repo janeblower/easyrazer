@@ -15,10 +15,7 @@ fn main() -> ExitCode {
     let command = std::env::args().nth(1);
     let result = match command.as_deref() {
         Some("run") => run::dispatch().map_err(std::io::Error::other),
-        Some("--console") => {
-            run::console();
-            Ok(())
-        }
+        Some("--console") => run::console(),
         Some("install") => scm::install(),
         Some("uninstall") => scm::uninstall(),
         Some("start") => scm::start(),

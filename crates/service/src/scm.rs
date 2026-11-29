@@ -25,9 +25,27 @@ fn other(e: windows_service::Error) -> io::Error {
     }
 }
 
-/// Refuses to register an executable that anyone but SYSTEM, administrators and
-/// TrustedInstaller could replace: it would run as SYSTEM.
+/// Whether `path` lies inside `dir`; both already resolved, compared without case.
+fn is_inside(path: &Path, dir: &Path) -> bool {
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+    Path::new(&lower(path)).starts_with(lower(dir))
+        && path.components().count() > dir.components().count()
+}
+
+/// Refuses to register an executable outside Program Files, or one that anyone but SYSTEM,
+/// administrators and TrustedInstaller could replace: it would run as SYSTEM. Development
+/// uses `--console` instead.
 fn check_location(exe: &Path) -> io::Result<()> {
+    let exe = &std::fs::canonicalize(exe)?;
+    let program_files = std::fs::canonicalize(sys::program_files()?)?;
+    if !is_inside(exe, &program_files) {
+        let message = format!(
+            "{} is outside {}; install with the installer, or run --console",
+            exe.display(),
+            program_files.display()
+        );
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
+    }
     let dir = exe
         .parent()
         .ok_or_else(|| io::Error::other("executable has no directory"))?;
@@ -91,12 +109,14 @@ pub fn install() -> io::Result<()> {
         })
         .map_err(other)?;
     let root = data::root()?;
-    if let Some((aside, why)) = data::prepare(&root)? {
-        println!(
-            "moved untrusted {} to {} ({why})",
-            root.display(),
-            aside.display()
-        );
+    let prepared = data::prepare(&root)?;
+    if let Some((aside, why)) = &prepared.moved {
+        let (root, aside) = (root.display(), aside.display());
+        println!("moved untrusted {root} to {aside} ({why})");
+    }
+    if prepared.root != root {
+        let (root, used) = (root.display(), prepared.root.display());
+        println!("could not move untrusted {root} aside; using {used}");
     }
     Ok(())
 }
@@ -147,4 +167,28 @@ pub fn uninstall() -> io::Result<()> {
     let service = open(ServiceAccess::STOP | ServiceAccess::QUERY_STATUS | ServiceAccess::DELETE)?;
     stop_service(&service)?;
     service.delete().map_err(other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_paths_inside_the_directory_pass() {
+        let dir = Path::new(r"\\?\C:\Program Files");
+        assert!(is_inside(
+            Path::new(r"\\?\C:\Program Files\EasyRazer\s.exe"),
+            dir
+        ));
+        assert!(is_inside(
+            Path::new(r"\\?\c:\program files\EasyRazer\s.exe"),
+            dir
+        ));
+        assert!(!is_inside(
+            Path::new(r"\\?\C:\Program Files Evil\s.exe"),
+            dir
+        ));
+        assert!(!is_inside(Path::new(r"\\?\C:\Users\me\s.exe"), dir));
+        assert!(!is_inside(dir, dir));
+    }
 }
