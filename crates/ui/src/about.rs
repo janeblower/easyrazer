@@ -1,6 +1,6 @@
 //! Who made the app, under which license, and where its source lives.
 
-use easyrazer_backend::api::{self, Link};
+use easyrazer_backend::api::Link;
 use egui::RichText;
 
 use crate::app::App;
@@ -61,7 +61,7 @@ fn sentence(ui: &mut egui::Ui, text: &str, slot: &str, name: &str, link: Link, e
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.label(RichText::new(before).color(theme::MUTED));
         if ui.link(RichText::new(name).color(theme::ACCENT)).clicked()
-            && let Err(e) = api::open_link(link)
+            && let Err(e) = crate::helper::open_link(link)
         {
             *error = e;
         }
