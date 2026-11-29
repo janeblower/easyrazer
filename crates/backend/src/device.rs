@@ -1365,9 +1365,11 @@ fn usable(d: &DeviceSpec, look: Option<Look>) -> Option<Look> {
     look.filter(|l| lighting::encode(d, &l.effect).is_ok())
 }
 
-/// A failed snapshot counts as "running": writing while Synapse is alive gets overwritten.
+/// Synapse by its signature, not its name: the service lets go of the keyboard's control
+/// interface for it, and a process that only borrows the name must not get it. A failed
+/// snapshot counts as "running": writing while Synapse is alive gets overwritten.
 pub fn synapse_running() -> bool {
-    crate::sys::process_running("RazerAppEngine.exe").unwrap_or(true)
+    crate::sys::razer_process_running("RazerAppEngine.exe").unwrap_or(true)
 }
 
 /// What `forget` found stale: `saved` when the settings changed, `resync` when the slots must be read again.
