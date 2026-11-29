@@ -4,7 +4,7 @@ use crate::{data, sys};
 use easyrazer_api::SERVICE_NAME;
 use std::ffi::OsString;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows_service::service::{
@@ -32,13 +32,33 @@ fn is_inside(path: &Path, dir: &Path) -> bool {
         && path.components().count() > dir.components().count()
 }
 
-/// Refuses to register an executable outside Program Files, or one that anyone but SYSTEM,
-/// administrators and TrustedInstaller could replace: it would run as SYSTEM. Development
+/// `path` without the `\\?\` prefix `canonicalize` adds to drive paths.
+fn plain(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// `exe` and every directory above it up to and including `dir`.
+fn chain(exe: &Path, dir: &Path) -> Vec<PathBuf> {
+    let depth = dir.components().count();
+    exe.ancestors()
+        .take_while(|p| p.components().count() >= depth)
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+/// Checks the executable can be registered and returns the path to register: resolved,
+/// so a link the user controls cannot stay in `ImagePath`. Refuses one outside Program
+/// Files, or one that anyone but SYSTEM, administrators and TrustedInstaller could
+/// replace, down any directory from Program Files: it would run as SYSTEM. Development
 /// uses `--console` instead.
-fn check_location(exe: &Path) -> io::Result<()> {
-    let exe = &std::fs::canonicalize(exe)?;
+fn check_location(exe: &Path) -> io::Result<PathBuf> {
+    let exe = std::fs::canonicalize(exe)?;
     let program_files = std::fs::canonicalize(sys::program_files()?)?;
-    if !is_inside(exe, &program_files) {
+    if !is_inside(&exe, &program_files) {
         let message = format!(
             "{} is outside {}; install with the installer, or run --console",
             exe.display(),
@@ -46,11 +66,8 @@ fn check_location(exe: &Path) -> io::Result<()> {
         );
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
     }
-    let dir = exe
-        .parent()
-        .ok_or_else(|| io::Error::other("executable has no directory"))?;
-    for path in [dir, exe] {
-        if let Some(sid) = sys::foreign_writer(&sys::security_of(path)?) {
+    for path in chain(&exe, &program_files) {
+        if let Some(sid) = sys::foreign_writer(&sys::security_of(&path)?) {
             let message = format!(
                 "{} is writable by {sid}; install into Program Files",
                 path.display()
@@ -58,12 +75,11 @@ fn check_location(exe: &Path) -> io::Result<()> {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
         }
     }
-    Ok(())
+    Ok(plain(&exe))
 }
 
 pub fn install() -> io::Result<()> {
-    let exe = std::env::current_exe()?;
-    check_location(&exe)?;
+    let exe = check_location(&std::env::current_exe()?)?;
     let info = ServiceInfo {
         name: SERVICE_NAME.into(),
         display_name: DISPLAY_NAME.into(),
@@ -190,5 +206,26 @@ mod tests {
         ));
         assert!(!is_inside(Path::new(r"\\?\C:\Users\me\s.exe"), dir));
         assert!(!is_inside(dir, dir));
+    }
+
+    #[test]
+    fn registered_path_is_plain() {
+        let exe = Path::new(r"\\?\C:\Program Files\EasyRazer\s.exe");
+        assert_eq!(plain(exe), Path::new(r"C:\Program Files\EasyRazer\s.exe"));
+        let unc = Path::new(r"\\?\UNC\host\share\s.exe");
+        assert_eq!(plain(unc), unc);
+    }
+
+    #[test]
+    fn every_directory_down_from_program_files_is_checked() {
+        let dir = Path::new(r"\\?\C:\Program Files");
+        let exe = Path::new(r"\\?\C:\Program Files\EasyRazer\bin\s.exe");
+        let expected = [
+            r"\\?\C:\Program Files\EasyRazer\bin\s.exe",
+            r"\\?\C:\Program Files\EasyRazer\bin",
+            r"\\?\C:\Program Files\EasyRazer",
+            r"\\?\C:\Program Files",
+        ];
+        assert_eq!(chain(exe, dir), expected.map(PathBuf::from));
     }
 }

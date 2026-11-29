@@ -20,7 +20,8 @@ const MAX_CONNECTIONS: usize = 32;
 const HIGH_RESERVE: usize = 8;
 /// Per (session, level, role).
 const MAX_PER_KIND: usize = 4;
-/// Connections of one session that have not finished `Hello` yet.
+/// Connections of one session and level that have not finished `Hello` yet; separate
+/// per level, so Medium clients cannot keep the window from connecting.
 const MAX_GREETING: usize = 4;
 const MAX_CALLS: usize = 16;
 const MAX_SERVER_CALLS: usize = 64;
@@ -73,7 +74,7 @@ struct Shared {
     calls: Arc<AtomicUsize>,
     next: AtomicU64,
     connections: Mutex<HashMap<u64, Connection>>,
-    greeting: Mutex<HashMap<u32, usize>>,
+    greeting: Mutex<HashMap<(u32, Level), usize>>,
     budget: Mutex<LogBudget>,
 }
 
@@ -207,6 +208,7 @@ fn clean(text: &str) -> String {
 fn accept_loop(shared: Arc<Shared>, mut listening: Pipe) {
     loop {
         let accepted = listening.accept();
+        let accepted_at = pipe::now();
         if shared.stop.is_set() {
             return;
         }
@@ -238,7 +240,7 @@ fn accept_loop(shared: Arc<Shared>, mut listening: Pipe) {
             let connected = connected.clone();
             move || {
                 let _slot = slot;
-                match serve(&shared, connected) {
+                match serve(&shared, connected, accepted_at) {
                     Err(e) if !hung_up(&e) => shared.client_log(&format!("client dropped: {e}")),
                     _ => {}
                 }
@@ -300,18 +302,25 @@ fn protocol(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why.to_owned())
 }
 
-/// Counts a session's connections that have not finished `Hello`.
-struct Greeting<'a>(&'a Shared, u32);
+/// Takes a place among the connections of `key` (session, level) waiting for `Hello`.
+fn greet(waiting: &mut HashMap<(u32, Level), usize>, key: (u32, Level)) -> bool {
+    let count = waiting.entry(key).or_default();
+    if *count >= MAX_GREETING {
+        return false;
+    }
+    *count += 1;
+    true
+}
+
+/// Counts connections that have not finished `Hello`, by session and level.
+struct Greeting<'a>(&'a Shared, (u32, Level));
 
 impl<'a> Greeting<'a> {
-    fn enter(shared: &'a Shared, session: u32) -> io::Result<Self> {
-        let mut greeting = lock(&shared.greeting);
-        let count = greeting.entry(session).or_default();
-        if *count >= MAX_GREETING {
+    fn enter(shared: &'a Shared, key: (u32, Level)) -> io::Result<Self> {
+        if !greet(&mut lock(&shared.greeting), key) {
             return Err(refused("too many connections waiting for Hello"));
         }
-        *count += 1;
-        Ok(Self(shared, session))
+        Ok(Self(shared, key))
     }
 }
 
@@ -350,8 +359,22 @@ impl Drop for Reply {
     }
 }
 
-fn serve(shared: &Arc<Shared>, pipe: Arc<Pipe>) -> io::Result<()> {
-    let greeting = Greeting::enter(shared, pipe.client_session()?)?;
+/// The client process, if it is the one that connected: a process created after the
+/// connection was accepted has taken over the PID of one that has exited.
+fn client_process(pipe: &Pipe, accepted: u64) -> io::Result<(u32, pipe::ProcessFacts)> {
+    let pid = pipe.client_pid()?;
+    let process = pipe::process(pid)?;
+    if process.created > accepted {
+        return Err(refused("client process exited; its PID was reused"));
+    }
+    Ok((pid, process))
+}
+
+fn serve(shared: &Arc<Shared>, pipe: Arc<Pipe>, accepted: u64) -> io::Result<()> {
+    let (_, process) = client_process(&pipe, accepted)?;
+    let level = level(process.token.rid, process.token.app_container)
+        .ok_or_else(|| refused("client below Medium or in an AppContainer"))?;
+    let greeting = Greeting::enter(shared, (pipe.client_session()?, level))?;
     let mut reader = Reader {
         pipe: pipe.clone(),
         deadline: Some(Instant::now() + HELLO_TIMEOUT),
@@ -362,7 +385,7 @@ fn serve(shared: &Arc<Shared>, pipe: Arc<Pipe>) -> io::Result<()> {
     };
     reader.deadline = None;
     drop(greeting);
-    let peer = identify(&pipe, role)?;
+    let peer = identify(&pipe, role, accepted)?;
     if proto != PROTO {
         let reply = ServerMsg::Incompatible {
             proto: PROTO,
@@ -468,12 +491,11 @@ fn grade(process: &TokenFacts, client: &TokenFacts, session: u32) -> Result<Leve
     Ok(own)
 }
 
-fn identify(pipe: &Pipe, role: Role) -> io::Result<Peer> {
+fn identify(pipe: &Pipe, role: Role, accepted: u64) -> io::Result<Peer> {
     let client = pipe.client_token()?;
-    let pid = pipe.client_pid()?;
+    let (pid, process) = client_process(pipe, accepted)?;
     let session = pipe.client_session()?;
-    let process = pipe::process_token(pid)?;
-    let level = grade(&process, &client, session).map_err(refused)?;
+    let level = grade(&process.token, &client, session).map_err(refused)?;
     Ok(Peer {
         pid,
         level,
@@ -541,6 +563,17 @@ mod tests {
         let long = clean(&"x".repeat(LOG_TEXT + 5));
         assert_eq!(long.chars().count(), LOG_TEXT + 1);
         assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn medium_clients_waiting_for_hello_leave_room_for_high() {
+        let mut waiting = HashMap::new();
+        for _ in 0..MAX_GREETING {
+            assert!(greet(&mut waiting, (1, Level::Medium)));
+        }
+        assert!(!greet(&mut waiting, (1, Level::Medium)));
+        assert!(greet(&mut waiting, (1, Level::High)));
+        assert!(greet(&mut waiting, (2, Level::Medium)));
     }
 
     #[test]

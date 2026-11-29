@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT, HANDLE,
+    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT, FILETIME, HANDLE,
     INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
@@ -35,9 +35,11 @@ use windows_sys::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,
     SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS_PROCESS,
 };
+use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentThread, INFINITE, OpenProcess, OpenProcessToken, OpenThreadToken,
-    PROCESS_QUERY_LIMITED_INFORMATION, ResetEvent, SetEvent, WaitForMultipleObjects,
+    CreateEventW, GetCurrentThread, GetProcessTimes, INFINITE, OpenProcess, OpenProcessToken,
+    OpenThreadToken, PROCESS_QUERY_LIMITED_INFORMATION, ResetEvent, SetEvent,
+    WaitForMultipleObjects,
 };
 
 /// SYSTEM, administrators and the owner get everything; interactive users read and write
@@ -394,14 +396,40 @@ impl Pipe {
     }
 }
 
-/// The primary token of process `pid`.
-pub fn process_token(pid: u32) -> io::Result<TokenFacts> {
+/// A process by PID: its primary token and when it was created.
+pub struct ProcessFacts {
+    pub token: TokenFacts,
+    /// Creation time, in the units of `now`.
+    pub created: u64,
+}
+
+fn filetime(time: FILETIME) -> u64 {
+    (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+}
+
+/// The current time as a FILETIME count.
+pub fn now() -> u64 {
+    let mut time = FILETIME::default();
+    // SAFETY: `time` is writable.
+    unsafe { GetSystemTimePreciseAsFileTime(&mut time) };
+    filetime(time)
+}
+
+pub fn process(pid: u32) -> io::Result<ProcessFacts> {
     // SAFETY: takes values only; the handle goes straight to `owned`.
     let process = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
     let mut token = ptr::null_mut();
     // SAFETY: the process handle is live; `token` is writable.
     check(unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) })?;
-    facts(&owned(token)?)
+    let token = facts(&owned(token)?)?;
+    let mut times = [FILETIME::default(); 4];
+    let [created, exited, kernel, user] = &mut times;
+    // SAFETY: the process handle is live; the four outputs are writable.
+    check(unsafe { GetProcessTimes(process.as_raw_handle(), created, exited, kernel, user) })?;
+    Ok(ProcessFacts {
+        token,
+        created: filetime(times[0]),
+    })
 }
 
 fn facts(token: &OwnedHandle) -> io::Result<TokenFacts> {

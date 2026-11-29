@@ -105,7 +105,7 @@ fn next(notices: &Notices) -> Notice {
 }
 
 fn elevated() -> bool {
-    pipe::process_token(std::process::id()).unwrap().rid >= 0x3000
+    pipe::process(std::process::id()).unwrap().token.rid >= 0x3000
 }
 
 #[test]
