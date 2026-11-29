@@ -35,6 +35,8 @@ jobs:
             from the Microsoft Store.
         run: |
           cd dist
+          # The service checks the installer it downloads against this before it runs it.
+          sha256sum EasyRazer-setup-*.exe > SHA256SUMS
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
               --notes "$NOTES" --generate-notes
