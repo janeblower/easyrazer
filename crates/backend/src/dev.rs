@@ -98,7 +98,7 @@ pub fn report(info: Option<&DeviceInfo>, s: &Settings, d: &DeviceData, entries: 
     }
     let _ = writeln!(
         out,
-        "settings: {} profiles, loaded {:?}, slots {:?}, {} macros, driver mode {}, confirm write {}, watch Synapse {}, on close {:?}, language {:?}",
+        "settings: {} profiles, loaded {:?}, slots {:?}, {} macros, driver mode {}, confirm write {}, watch Synapse {}, language {:?}",
         d.profiles.len(),
         d.loaded,
         d.slots.keys().collect::<Vec<_>>(),
@@ -106,7 +106,6 @@ pub fn report(info: Option<&DeviceInfo>, s: &Settings, d: &DeviceData, entries: 
         d.driver_mode,
         s.confirm_write,
         s.watch_synapse,
-        s.close_action,
         s.language,
     );
     out.push_str("\nlog:\n");

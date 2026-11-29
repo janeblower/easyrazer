@@ -22,6 +22,7 @@
     "medium": "The window runs without administrator rights, so the service will not take changes from it"
   },
   "startup": {
+    "notInstalled": "EasyRazer is not installed: its service is missing. Run the EasyRazer installer.",
     "failed": "EasyRazer could not open its window: {error}",
     "glPack": "On Windows on ARM, OpenGL comes with the \"OpenCL, OpenGL and Vulkan Compatibility Pack\" from the Microsoft Store. Open its page?"
   },
@@ -327,19 +328,6 @@
       "warning": "Any program you ran could have changed this file. Bring it over only if these numbers look like your own setup.",
       "macros": "Bring over macros too (they type on their own; off unless you are sure)"
     },
-    "autostart": {
-      "title": "Start EasyRazer with Windows?",
-      "text": "It will stay in the tray and bring the lighting back by itself.",
-      "no": "No thanks",
-      "yes": "Turn on"
-    },
-    "close": {
-      "title": "Close the window",
-      "text": "In the tray EasyRazer keeps watching the keyboard and brings the lighting back after a replug.",
-      "exit": "Quit",
-      "tray": "Minimize to tray",
-      "unapplied": "Changes not applied will be lost."
-    },
     "write": {
       "title": "Save to keyboard memory?",
       "text": "The settings will stay in the keyboard and work without EasyRazer. Its flash memory wears out with rewrites — don't do this too often.",
@@ -350,10 +338,6 @@
   "settings": {
     "language": "Language",
     "autostart": "Start with Windows",
-    "onClose": "On window close",
-    "ask": "Ask",
-    "tray": "Minimize to tray",
-    "exit": "Quit",
     "watchSynapse": "Watch for Synapse",
     "confirmWrite": "Ask before saving to keyboard memory",
     "wheelVolume": "Keyboard wheel controls volume",
@@ -362,7 +346,6 @@
     "unverifiedWrites": "Write to unverified keyboards",
     "groups": { "app": "App", "updates": "Updates", "keyboard": "Keyboard", "gamepad": "Virtual gamepad and keyboard", "dev": "For developers" },
     "hints": {
-      "onClose": "In the tray EasyRazer keeps watching the keyboard and restores the lighting after a reconnect.",
       "autostart": "EasyRazer starts in the tray and restores the lighting. Driver mode works only while the app is running.",
       "watchSynapse": "While Razer Synapse is running, EasyRazer says so and does not write to the keyboard.",
       "confirmWrite": "The keyboard's flash memory wears out with rewrites.",
@@ -469,7 +452,6 @@
     "forgetConnected": "Unplug the keyboard first",
     "busy": "The keyboard is busy, try again",
     "macroUnwritten": "The macro is not in the keyboard: write it in Macros, or write the binding",
-    "autostart": "Autostart: {error}",
     "engine": "Rapid Trigger did not start: {error}",
     "profileSlot": "Slot {n}",
     "customNotSaved": "The custom layout cannot be saved to the keyboard",

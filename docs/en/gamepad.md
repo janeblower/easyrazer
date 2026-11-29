@@ -7,26 +7,20 @@ and Q/E to the left/right triggers. Existing empty layouts receive these default
 once; custom assignments and later clearing of assignments are preserved.
 
 The editor, including the controller preview, is inactive in hardware mode
-and until the hidshim driver is installed. Click **Install hidshim** in the tab
-and approve Windows' administrator prompt. EasyRazer downloads the latest
-[hidshim](https://github.com/janeblower/hidshim) release, checks it against the
-SHA-256 sums published with that release and runs its installer. hidshim copies itself to `Program Files\hidshim`,
-appears among installed apps and can be uninstalled there or in EasyRazer's
-Settings. It signs its user-mode driver on the machine with a certificate whose
-key exists only in memory during signing and trusts that certificate in Windows'
-local-machine Root and TrustedPublisher stores; uninstalling removes it. It does
-not change Secure Boot or test-signing settings. If HIDMaestro, which earlier
-versions used, is still installed, EasyRazer offers to remove it first.
+and until the hidshim drivers are installed. The EasyRazer installer installs them; if they
+are missing or removed, click **Install hidshim** in the tab (the service installs them
+from its own files: no administrator prompt, no network). hidshim is built into EasyRazer,
+so a new driver version comes with a new EasyRazer release. It signs its user-mode driver
+on the machine with a certificate whose key exists only in memory during signing and trusts
+that certificate in the Windows local-machine Root and TrustedPublisher stores; uninstalling
+removes it. It does not change Secure Boot or test-signing settings. If HIDMaestro, which
+earlier versions used, is still installed, EasyRazer offers to remove it first.
 
 Enable driver mode to receive live key depth. Select a controller control and
 assign a keyboard key, then apply the changes. The **Enabled in this profile**
 switch takes effect at once, without Apply. Gamepad output starts when both
-driver mode and the switch are on. EasyRazer drives the pad itself, without
-administrator rights. Windows asks for them only when the pad has to be brought
-back, once after each restart of Windows, and only when you turn the gamepad on
-with the switch or Fn+G; starting EasyRazer never asks. With **Start the driver
-with Windows** on in the settings, hidshim brings the pad back at boot and that
-prompt goes away. If the pad cannot start,
+driver mode and the switch are on. The service brings the pad and the keyboard back at boot, so turning the gamepad on
+asks for no administrator rights. If the pad cannot start,
 the editor shows why with a **Retry** button, and the keyboard engine keeps
 running.
 

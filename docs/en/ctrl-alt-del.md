@@ -43,8 +43,8 @@ service or run as LocalSystem, or be a `uiAccess` app signed with Authenticode a
 installed in Program Files or System32. In every case the "Disable or enable software
 Secure Attention Sequence" group policy (`SoftwareSASGeneration`) has to allow it.
 
-Rejected: EasyRazer is a single portable `.exe` and does not install services or change
-machine-wide policies.
+Rejected: the EasyRazer service does not change machine-wide policies such as
+`SoftwareSASGeneration`, and nothing in EasyRazer needs the Secure Attention Sequence.
 
 ### `uiAccess` and a SYSTEM helper
 

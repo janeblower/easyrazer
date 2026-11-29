@@ -4,15 +4,6 @@ use razer_core::macros::Event;
 use razer_core::rapid::SnapGroup;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CloseAction {
-    #[default]
-    Ask,
-    Tray,
-    Exit,
-}
-
 /// Rapid Trigger of one key in mm; kept while off, so turning it back on brings the values back.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Rapid {

@@ -7,7 +7,7 @@ use easyrazer_api::dto::{
     KeyPath, LegacySummary, LightingState, MacroState, Migrated, ProfilesView, Status, TrayInfo, WindowOpened, WriteResult,
 };
 use easyrazer_api::gamepad::{Config, DriverStatus, Input};
-use easyrazer_api::settings::{CloseAction, DevPanel, DevTraffic, DevWindow};
+use easyrazer_api::settings::{DevPanel, DevTraffic, DevWindow};
 use easyrazer_api::{Handler, Helper, NOT_LIVE, Peer};
 use razer_core::binding::Action;
 use razer_core::lighting::Look;
@@ -243,14 +243,6 @@ impl Handler for Service {
 
     fn set_confirm_write(&self, _: &Peer, on: bool) -> R<()> {
         self.backend.set_confirm_write(on)
-    }
-
-    fn autostart_offered(&self, _: &Peer) -> R<()> {
-        self.backend.autostart_offered()
-    }
-
-    fn set_close_action(&self, _: &Peer, action: CloseAction) -> R<()> {
-        self.backend.set_close_action(action)
     }
 
     fn set_check_updates(&self, _: &Peer, on: bool) -> R<()> {

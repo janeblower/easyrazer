@@ -1,6 +1,4 @@
-//! What a start of `easyrazer.exe` is for. The shortcut starts the launcher: with the service
-//! installed it asks the service to open the window at High in this session and exits; without
-//! it, the window runs here, as before the service.
+//! What a start of `easyrazer.exe` is for. The shortcut starts the launcher: it asks the service to open the window at High in this session and exits.
 
 use easyrazer_api::{Api, Client, Options, PIPE_NAME, Role, Trust};
 use easyrazer_backend::{autostart, sys};

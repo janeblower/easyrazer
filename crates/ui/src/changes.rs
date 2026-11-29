@@ -112,10 +112,6 @@ pub fn summarize(app: &App) -> Summary {
     }
 }
 
-pub fn has_unapplied(app: &App) -> bool {
-    ORDER.iter().any(|&id| pending(app, id) > 0)
-}
-
 /// One after another, asking each in turn: an earlier one can leave the next unable to act.
 pub fn apply_all(app: &mut App) {
     apply_from(app, 0);

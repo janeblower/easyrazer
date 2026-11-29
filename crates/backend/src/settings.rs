@@ -10,7 +10,7 @@ use razer_core::profiles::Snapshot;
 use serde::{Deserialize, Serialize};
 
 pub use easyrazer_api::dto::Migrated;
-pub use easyrazer_api::settings::{CloseAction, DEV_LOG_SIZE, DEV_LOG_SIZES, DEV_RECENT_MAX, DevPanel, DevTraffic, DevWindow, Dock, Macro, Rapid, SnapTap};
+pub use easyrazer_api::settings::{DEV_LOG_SIZE, DEV_LOG_SIZES, DEV_RECENT_MAX, DevPanel, DevTraffic, DevWindow, Dock, Macro, Rapid, SnapTap};
 
 /// An unknown value must not reset the whole file.
 fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
@@ -78,12 +78,8 @@ pub struct Settings {
     pub gamepad_defaults: bool,
     /// Ask before writing the keyboard's flash.
     pub confirm_write: bool,
-    #[serde(deserialize_with = "lenient")]
-    pub close_action: CloseAction,
     /// Off: Synapse is taken as absent and `tasklist` is never run.
     pub watch_synapse: bool,
-    /// The first-run autostart question has been answered.
-    pub autostart_offered: bool,
     /// Look for a newer release on GitHub at start and once a day.
     pub check_updates: bool,
     /// Interface language; `None` until the window picks one from the system.
@@ -139,9 +135,7 @@ impl Default for Settings {
             legacy: BTreeMap::new(),
             gamepad_defaults: true,
             confirm_write: true,
-            close_action: CloseAction::Ask,
             watch_synapse: true,
-            autostart_offered: false,
             check_updates: true,
             language: None,
             dev_mode: false,
@@ -643,10 +637,9 @@ mod tests {
         assert_eq!((early.legacy[&LEGACY_MODEL].profiles[0].id, early.language.as_deref()), (3, Some("ru")));
         let mut current = Settings::default();
         current.devices.insert("PM1".into(), DeviceData { pid: 0x0266, profiles: vec![profile(4, Some(1))], ..Default::default() });
-        current.close_action = CloseAction::Tray;
         let text = serde_json::to_string(&current).unwrap();
         assert_eq!(parse_legacy(&text).unwrap().devices["PM1"].profiles[0].id, 4);
-        let text = r#"{"close_action": "minimize", "watch_synapse": false}"#;
+        let text = r#"{"close_action": "minimize", "autostart_offered": true, "watch_synapse": false}"#;
         assert!(!parse_legacy(text).unwrap().watch_synapse, "an unknown value keeps the rest");
     }
 
@@ -846,9 +839,7 @@ mod tests {
             legacy: [(0x02A6, DeviceData { pid: 0x02A6, profiles: vec![profile(2, None)], ..Default::default() })].into(),
             gamepad_defaults: true,
             confirm_write: false,
-            close_action: CloseAction::Tray,
             watch_synapse: false,
-            autostart_offered: true,
             check_updates: false,
             language: Some("ru".into()),
             dev_mode: true,
@@ -875,25 +866,19 @@ mod tests {
     #[test]
     fn new_fields_have_defaults() {
         let s = parse("{}");
-        assert_eq!((s.close_action, s.watch_synapse, s.autostart_offered), (CloseAction::Ask, true, false));
+        assert!(s.watch_synapse);
     }
 
     #[test]
-    fn unknown_close_action_is_ask_and_keeps_the_rest() {
-        let s = parse("{\"close_action\": \"minimize\", \"confirm_write\": false, \"watch_synapse\": false}");
-        assert_eq!((s.close_action, s.confirm_write, s.watch_synapse), (CloseAction::Ask, false, false));
+    fn fields_of_earlier_versions_are_ignored_and_keep_the_rest() {
+        let s = parse("{\"close_action\": \"tray\", \"autostart_offered\": true, \"confirm_write\": false, \"watch_synapse\": false}");
+        assert_eq!((s.confirm_write, s.watch_synapse), (false, false));
     }
 
     #[test]
     fn an_unreadable_dev_panel_is_dropped_and_keeps_the_rest() {
         let s = parse("{\"dev_panel\": {\"open\": true, \"dock\": \"nowhere\", \"size\": 1}, \"confirm_write\": false}");
         assert_eq!((s.dev_panel, s.confirm_write), (None, false));
-    }
-
-    #[test]
-    fn reads_close_action() {
-        assert_eq!(parse("{\"close_action\": \"tray\"}").close_action, CloseAction::Tray);
-        assert_eq!(parse("{\"close_action\": \"exit\"}").close_action, CloseAction::Exit);
     }
 
     #[test]

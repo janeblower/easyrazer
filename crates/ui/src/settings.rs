@@ -6,7 +6,6 @@ use easyrazer_api::Api;
 use easyrazer_api::dto::KeyPath;
 use easyrazer_backend::api::AppSettings;
 use easyrazer_backend::i18n;
-use easyrazer_backend::settings::CloseAction;
 use egui::{RichText, Stroke, Ui};
 
 use crate::app::{App, Tab};
@@ -128,29 +127,10 @@ fn app_group(app: &mut App, ui: &mut Ui, s: &AppSettings) {
             }
         });
     });
-    let actions = [(CloseAction::Ask, app.t("settings.ask")), (CloseAction::Tray, app.t("settings.tray")), (CloseAction::Exit, app.t("settings.exit"))];
-    // Closing the window with the service only ends it: there is nothing to choose.
-    if app.tray.is_some() {
-        close_row(app, ui, s, &actions);
-    }
     row(ui, &app.t("settings.autostart"), Some(&app.t("settings.hints.autostart")), SWITCH, |ui| {
         if let Some(on) = switch(ui, app.autostart_on(), true) {
             app.settings_message = app.set_autostart(on).err().unwrap_or_default();
         }
-    });
-}
-
-fn close_row(app: &mut App, ui: &mut Ui, s: &AppSettings, actions: &[(CloseAction, String)]) {
-    row(ui, &app.t("settings.onClose"), Some(&app.t("settings.hints.onClose")), WIDE, |ui| {
-        let shown = actions.iter().find(|(a, _)| *a == s.close_action).map_or(String::new(), |(_, t)| t.clone());
-        egui::ComboBox::from_id_salt("close").selected_text(shown).width(180.0).show_ui(ui, |ui| {
-            for (a, text) in actions {
-                if ui.selectable_label(*a == s.close_action, text).clicked() {
-                    let a = *a;
-                    set(app, move |b| b.set_close_action(a));
-                }
-            }
-        });
     });
 }
 
