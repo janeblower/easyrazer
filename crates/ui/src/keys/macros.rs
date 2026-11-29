@@ -1,5 +1,6 @@
 //! The macro library and its editor: steps typed by hand or recorded from the keyboard.
 
+use easyrazer_api::Api;
 use std::time::Instant;
 
 use easyrazer_backend::device::MacroState;
@@ -117,7 +118,7 @@ fn open(app: &mut App, id: Option<u16>) {
 /// Runs a macro command; `then` gets its result, the message says how it went.
 fn run<T: Send + 'static>(
     app: &mut App,
-    work: impl FnOnce(&easyrazer_backend::Backend, &str) -> Result<T, String> + Send + 'static,
+    work: impl FnOnce(&crate::service::Service, String) -> Result<T, String> + Send + 'static,
     state: fn(&T) -> MacroState,
     done: &'static str,
     then: impl FnOnce(&mut App, T) + Send + 'static,
@@ -125,7 +126,7 @@ fn run<T: Send + 'static>(
     let Some(kb) = app.keyboard.clone() else { return };
     app.macros.busy = true;
     let worker_kb = kb.clone();
-    app.jobs.run(move |b| work(b, &worker_kb), move |app, r| {
+    app.jobs.run(move |b| work(b, worker_kb), move |app, r| {
         app.macros.busy = false;
         match r {
             Ok(v) if app.ours(Some(&kb)) => {

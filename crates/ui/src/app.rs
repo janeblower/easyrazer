@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use easyrazer_backend::api::KeyView;
-use easyrazer_backend::boards::DevicesView;
-use easyrazer_backend::device::{MacroState, ProfilesView, Status};
-use easyrazer_backend::settings::CloseAction;
-use easyrazer_backend::{Backend, Event, api, autostart, i18n};
+use easyrazer_api::dto::{AppSettings, DevicesView, MacroState, ProfilesView, Status};
+use easyrazer_api::settings::CloseAction;
+use easyrazer_api::layout::{self, KeyView};
+use easyrazer_api::{Api, Event, Level, Notice, i18n};
+use easyrazer_backend::autostart;
 use egui::ViewportCommand;
 
 use crate::dialogs::Dialog;
@@ -18,6 +18,7 @@ use crate::gamepad::GamepadState;
 use crate::instance::ACTIVATE_REQUESTED;
 use crate::jobs::{Done, Jobs};
 use crate::keys::model::KeyEdits;
+use crate::service::{Events, Service};
 use crate::tray::{self, Tray};
 use crate::{shell, theme};
 
@@ -56,10 +57,13 @@ const TRIM_AFTER_START: Duration = Duration::from_secs(20);
 pub struct App {
     pub jobs: Jobs,
     done: Receiver<Done>,
-    events: Receiver<Event>,
+    events: Receiver<Notice>,
     pub tray: Tray,
     /// Read by the event pump: key depth is dropped while nobody sees it.
     visible: Arc<AtomicBool>,
+    /// The streams asked from the service: key depth while the window is seen, and the HID log
+    /// in developer mode.
+    subscribed: Option<(bool, bool)>,
     pub lang: String,
     pub tab: Tab,
     pub section: Section,
@@ -92,10 +96,11 @@ pub struct App {
     pub keys_view: crate::keys::View,
     pub macros: crate::keys::macros::Editor,
     pub lighting: crate::lighting::Lighting,
-    pub settings_view: Option<easyrazer_backend::api::AppSettings>,
+    pub settings_view: Option<AppSettings>,
     pub settings_message: String,
     pub dev: crate::dev::Dev,
     pub updates: crate::updates::Updates,
+    pub key_path: crate::settings::KeyPathPoll,
     /// The key last moved in driver mode: its depth and travel 0..255, whether it is down, and the key.
     pub lead: (u8, u8, bool, u8),
     /// When a hidden window gives its memory back.
@@ -104,13 +109,15 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(backend: Arc<Backend>, events: Receiver<Event>, tray: Tray, ctx: &egui::Context, shown: bool) -> Self {
+    pub fn new(service: Arc<Service>, events: Events, tray: Tray, ctx: &egui::Context, shown: bool) -> Self {
         crate::icons::install(ctx);
         let visible = Arc::new(AtomicBool::new(shown));
         let events = pump(events, ctx.clone(), visible.clone());
-        let (jobs, done) = Jobs::new(backend.clone(), ctx.clone());
+        let lang = service_lang(&service);
+        let (jobs, done) = Jobs::new(service, ctx.clone());
         let mut app = Self {
-            lang: backend.lang(),
+            lang,
+            subscribed: None,
             jobs,
             done,
             events,
@@ -122,7 +129,7 @@ impl App {
             devices: None,
             status: None,
             // Before anything that takes the device lock: a connect can hold it for the whole read.
-            layout: api::layout(None),
+            layout: layout::layout(None),
             layout_model: None,
             profiles: None,
             macro_state: None,
@@ -146,6 +153,7 @@ impl App {
             settings_message: String::new(),
             dev: Default::default(),
             updates: Default::default(),
+            key_path: Default::default(),
             lead: (0, 0, false, 0),
             trim_at: (!shown).then(|| Instant::now() + TRIM_AFTER_START),
             quitting: false,
@@ -174,20 +182,54 @@ impl App {
     }
 
     fn start(&mut self) {
-        let b = self.jobs.backend();
-        let settings = b.app_settings();
-        if !settings.autostart_offered {
+        let b = self.jobs.shared();
+        if b.level() == Some(Level::Medium) {
+            self.show_error(self.t("service.medium"));
+        }
+        let settings = match b.app_settings() {
+            Ok(settings) => settings,
+            Err(e) => return self.show_error(e),
+        };
+        if !settings.autostart_offered && !self.dialogs.iter().any(|d| matches!(d, Dialog::Autostart)) {
             self.dialogs.push(Dialog::Autostart);
         }
         // The tray and backend messages follow the stored language.
         if settings.language.is_none() {
             let _ = b.set_language(i18n::system_language(&easyrazer_backend::sys::user_locale()).to_string());
         }
-        self.lang = b.lang();
+        self.lang = service_lang(&b);
         self.tray.retitle(&self.lang);
-        b.window_ready();
+        self.subscribed = None;
+        crate::settings::reload(self);
         self.load_devices();
         self.load_macros();
+    }
+
+    /// Key depth while the window is seen, the HID log too in developer mode.
+    pub fn sync_subscription(&mut self, dev_mode: bool) {
+        let visible = self.is_visible();
+        let want = (visible, visible && dev_mode);
+        if self.subscribed != Some(want) {
+            self.subscribed = Some(want);
+            self.jobs.service().subscribe(want.0, want.1);
+        }
+    }
+
+    fn dev_mode(&self) -> bool {
+        self.settings_view.as_ref().is_some_and(|s| s.dev_mode)
+    }
+
+    fn on_notice(&mut self, n: Notice) {
+        match n {
+            Notice::Event(e) => self.on_event(e),
+            Notice::Disconnected => self.show_error(self.t("service.lost")),
+            Notice::Reconnected { .. } => {
+                self.app_error = None;
+                self.start();
+            }
+            Notice::Incompatible { version, .. } => self.show_error(self.tf("service.incompatible", &[("version", &version)])),
+            Notice::Tray(_) => {}
+        }
     }
 
     pub fn t(&self, key: &str) -> String {
@@ -287,7 +329,7 @@ impl App {
                 crate::dev::on_settings(self);
             }
             Event::LanguageChanged => {
-                self.lang = self.jobs.backend().lang();
+                self.lang = service_lang(self.jobs.service());
                 self.tray.retitle(&self.lang);
             }
             Event::Error(message) => self.show_error(message),
@@ -301,16 +343,18 @@ impl App {
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
+        self.sync_subscription(self.dev_mode());
     }
 
     /// To the tray: the edits go, as they would with the window, and so does any lighting preview.
     pub fn hide(&mut self, ctx: &egui::Context) {
         self.visible.store(false, Ordering::Relaxed);
+        self.sync_subscription(self.dev_mode());
         self.depth = [0; 256];
         self.trim_at = Some(Instant::now() + TRIM_AFTER);
         crate::changes::revert_all(self);
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-        if let Err(e) = self.jobs.backend().drop_previews() {
+        if let Err(e) = self.jobs.service().drop_previews() {
             self.show_error(e);
         }
     }
@@ -348,8 +392,9 @@ impl App {
             return;
         }
         self.trim_at = None;
-        // Driver mode types from this process: its pages stay where a key press finds them.
-        if !self.is_visible() && !self.driver() {
+        // Driver mode types from this process when no service does: its pages stay where a key
+        // press finds them.
+        if !self.is_visible() && (self.jobs.service().remote() || !self.driver()) {
             easyrazer_backend::sys::trim_working_set();
         }
     }
@@ -358,7 +403,8 @@ impl App {
         if self.quitting || !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
-        match self.jobs.backend().close_action() {
+        let action = self.jobs.service().app_settings().map(|s| s.close_action).unwrap_or_default();
+        match action {
             CloseAction::Exit => self.quitting = true,
             CloseAction::Ask => {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -384,8 +430,8 @@ impl eframe::App for App {
         if ACTIVATE_REQUESTED.swap(false, Ordering::Relaxed) {
             self.show(ctx);
         }
-        while let Ok(e) = self.events.try_recv() {
-            self.on_event(e);
+        while let Ok(n) = self.events.try_recv() {
+            self.on_notice(n);
         }
         while let Ok(done) = self.done.try_recv() {
             done(self);
@@ -401,6 +447,7 @@ impl eframe::App for App {
         crate::gamepad::poll(self);
         crate::lighting::tick(self);
         crate::updates::tick(self);
+        crate::settings::poll_key_path(self);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -426,16 +473,21 @@ impl eframe::App for App {
     }
 }
 
-/// Moves backend events to the window and wakes it; key depth only while it is seen, so a game
-/// session in the tray costs nothing.
-fn pump(events: Receiver<Event>, ctx: egui::Context, visible: Arc<AtomicBool>) -> Receiver<Event> {
+/// The language the service speaks, which the window follows.
+fn service_lang(service: &Service) -> String {
+    service.app_settings().ok().and_then(|s| s.language).unwrap_or_else(|| "en".into())
+}
+
+/// Moves the engine's notices to the window and wakes it; key depth only while it is seen, so a
+/// game session in the tray costs nothing.
+fn pump(events: Events, ctx: egui::Context, visible: Arc<AtomicBool>) -> Receiver<Notice> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        for e in events {
-            if matches!(e, Event::KeyDepth { .. }) && !visible.load(Ordering::Relaxed) {
+        while let Some(n) = events.recv() {
+            if matches!(n, Notice::Event(Event::KeyDepth { .. })) && !visible.load(Ordering::Relaxed) {
                 continue;
             }
-            if tx.send(e).is_err() {
+            if tx.send(n).is_err() {
                 return;
             }
             ctx.request_repaint();

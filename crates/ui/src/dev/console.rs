@@ -1,6 +1,7 @@
 //! The command console: lines typed as `name bytes…` or `CC:II bytes…`, sent to the keyboard
 //! after a question when they would write its flash.
 
+use easyrazer_api::Api;
 use std::collections::BTreeMap;
 
 use egui::{RichText, Ui};
@@ -169,7 +170,7 @@ fn send(app: &mut App, p: Parsed, text: String) {
     c.recent.insert(0, text.clone());
     c.recent.truncate(DEV_RECENT_MAX);
     c.line.clear();
-    if let Err(e) = app.jobs.backend().add_dev_recent(text) {
+    if let Err(e) = app.jobs.service().add_dev_recent(text) {
         app.show_error(e);
     }
     let Some(id) = app.keyboard.clone() else {
@@ -177,7 +178,7 @@ fn send(app: &mut App, p: Parsed, text: String) {
         app.dev.console.print(Kind::Error, none, None);
         return;
     };
-    app.jobs.run(move |b| b.dev_exchange(&id, p.class, p.id, p.size, &p.args), |app, r: Result<Entry, String>| match r {
+    app.jobs.run(move |b| b.dev_exchange(id.clone(), p.class, p.id, p.size, p.args), |app, r: Result<Entry, String>| match r {
         Ok(e) => {
             app.dev.from_console.insert(e.seq);
             let reply = if e.reply.is_empty() { "—".to_string() } else { hex(&e.reply) };

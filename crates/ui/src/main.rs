@@ -13,6 +13,7 @@ mod jobs;
 mod keypath;
 mod keys;
 mod lighting;
+mod service;
 mod session;
 mod settings;
 mod shell;
@@ -23,10 +24,11 @@ mod tray;
 mod updates;
 mod widgets;
 
+use easyrazer_api::Api;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use easyrazer_backend::{Backend, autostart, device};
+use easyrazer_backend::{autostart, device, i18n};
 
 const ICON: &[u8] = include_bytes!("../assets/icon.png");
 
@@ -40,15 +42,26 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let Some(instance) = instance::acquire() else { return Ok(()) };
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        // Only the main thread takes the process down; elsewhere panics are caught and the engine restarts.
-        if std::thread::current().name() == Some("main") {
-            device::release_keyboard();
+    let (service, events) = match service::connect() {
+        Ok(connected) => connected,
+        Err(e) => {
+            startup_failed(i18n::system_language(&easyrazer_backend::sys::user_locale()), &e);
+            std::process::exit(1);
         }
-        default_hook(info);
-    }));
-    let (backend, events) = Backend::new().expect("hidapi init");
+    };
+    // The keyboards are the service's when it runs; this process lets go only of its own.
+    if !service.remote() {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // Only the main thread takes the process down; elsewhere panics are caught and the engine restarts.
+            if std::thread::current().name() == Some("main") {
+                device::release_keyboard();
+            }
+            default_hook(info);
+        }));
+    }
+    let service = Arc::new(service);
+    let lang = service.app_settings().ok().and_then(|s| s.language).unwrap_or_else(|| "en".into());
     let shown = !args.iter().any(|a| a == autostart::TRAY_ARG);
     let icon = eframe::icon_data::from_png_bytes(ICON).expect("bundled icon");
     let options = eframe::NativeOptions {
@@ -60,7 +73,8 @@ fn main() -> eframe::Result {
             .with_visible(shown),
         ..Default::default()
     };
-    let shutdown = backend.clone();
+    let shutdown = service.clone();
+    let tray_lang = lang.clone();
     let started = Arc::new(AtomicBool::new(false));
     let created = started.clone();
     // eframe panics, not errs, when OpenGL has no usable configuration.
@@ -70,23 +84,22 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             created.store(true, Ordering::Relaxed);
             theme::install(&cc.egui_ctx);
-            let tray = tray::Tray::new(&icon, &backend.lang(), &cc.egui_ctx).map_err(|e| e.to_string())?;
+            let tray = tray::Tray::new(&icon, &tray_lang, &cc.egui_ctx).map_err(|e| e.to_string())?;
             instance.on_activate(cc.egui_ctx.clone());
-            backend.start(shown);
-            Ok(Box::new(app::App::new(backend, events, tray, &cc.egui_ctx, shown)))
+            Ok(Box::new(app::App::new(service, events, tray, &cc.egui_ctx, shown)))
         }),
     )));
     shutdown.shutdown();
     let opened = started.load(Ordering::Relaxed);
     match run {
         Ok(Err(e)) if !opened => {
-            startup_failed(&shutdown.lang(), &e.to_string());
+            startup_failed(&lang, &e.to_string());
             Err(e)
         }
         Ok(result) => result,
         Err(panic) if !opened => {
             let text = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
-            startup_failed(&shutdown.lang(), &text);
+            startup_failed(&lang, &text);
             std::process::exit(1);
         }
         Err(panic) => std::panic::resume_unwind(panic),
@@ -95,7 +108,7 @@ fn main() -> eframe::Result {
 
 /// Built without a console, the exe would otherwise end without a word.
 fn startup_failed(lang: &str, error: &str) {
-    use easyrazer_backend::{api, i18n};
+    use easyrazer_backend::api;
     use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
     let mut text = i18n::tf(lang, "startup.failed", &[("error", error)]);
     // Windows on ARM has OpenGL only through a Store package.

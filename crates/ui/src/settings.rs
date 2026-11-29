@@ -1,12 +1,16 @@
 //! The Settings tab: the app, the keyboard, the gamepad driver and the developer switches.
 
-use easyrazer_backend::api::{self, AppSettings};
+use std::time::{Duration, Instant};
+
+use easyrazer_api::Api;
+use easyrazer_api::dto::KeyPath;
+use easyrazer_backend::api::AppSettings;
 use easyrazer_backend::gamepad::drivers;
 use easyrazer_backend::i18n;
 use easyrazer_backend::settings::CloseAction;
 use egui::{RichText, Stroke, Ui};
 
-use crate::app::App;
+use crate::app::{App, Tab};
 use crate::dialogs::Dialog;
 use crate::gamepad::{self, DriverOp};
 use crate::icons::{self, Icon};
@@ -16,12 +20,20 @@ use crate::{theme, widgets};
 
 /// The settings as last read; read again after every change and on `SettingsChanged`.
 pub fn reload(app: &mut App) {
-    app.settings_view = Some(app.jobs.backend().app_settings());
+    match app.jobs.service().app_settings() {
+        Ok(s) => {
+            let dev_mode = s.dev_mode;
+            crate::gamepad::set_available(s.gamepad);
+            app.settings_view = Some(s);
+            app.sync_subscription(dev_mode);
+        }
+        Err(e) => app.settings_message = e,
+    }
 }
 
 /// Runs a setting change and reads the settings back, whatever came of it.
-fn set(app: &mut App, change: impl FnOnce(&easyrazer_backend::Backend) -> Result<(), String>) {
-    app.settings_message = change(app.jobs.backend()).err().unwrap_or_default();
+fn set(app: &mut App, change: impl FnOnce(&crate::service::Service) -> Result<(), String>) {
+    app.settings_message = change(app.jobs.service()).err().unwrap_or_default();
     reload(app);
 }
 
@@ -91,7 +103,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
         });
         column(ui, &mut |ui| {
             block(ui, &app.t("settings.groups.keyboard"), theme::MUTED, None, |ui| keyboard_group(app, ui, &s));
-            if easyrazer_backend::gamepad::AVAILABLE {
+            if crate::gamepad::available() {
                 block(ui, &app.t("settings.groups.gamepad"), theme::MUTED, None, |ui| driver_group(app, ui));
             }
         });
@@ -169,13 +181,33 @@ fn keyboard_group(app: &mut App, ui: &mut Ui, s: &AppSettings) {
     key_path_row(app, ui);
 }
 
+/// The way keys reach Windows, asked again every second while the settings are on screen: it
+/// moves without an event, by the status poll, a failed claim or a retry.
+#[derive(Default)]
+pub struct KeyPathPoll {
+    path: Option<KeyPath>,
+    next: Option<Instant>,
+    asking: bool,
+}
+
+pub fn poll_key_path(app: &mut App) {
+    if app.tab != Tab::Settings || !app.is_visible() || app.key_path.asking || app.key_path.next.is_some_and(|t| t > Instant::now()) {
+        return;
+    }
+    app.key_path.asking = true;
+    app.jobs.run(|b| b.key_path(), |app, r| {
+        app.key_path = KeyPathPoll { path: r.ok().flatten(), next: Some(Instant::now() + KEY_PATH_POLL), asking: false };
+        app.jobs.wake_after(KEY_PATH_POLL);
+    });
+}
+
+const KEY_PATH_POLL: Duration = Duration::from_secs(1);
+
 /// Shown while driver mode runs: the way keys reach Windows, and why it is not the driver.
 fn key_path_row(app: &App, ui: &mut Ui) {
-    let Some(path) = api::key_path() else { return };
+    let Some(path) = app.key_path.path else { return };
     let driver = app.gamepad.driver.as_ref();
     let line = crate::keypath::describe(path, driver.is_some_and(|d| d.installed), driver.map(|d| d.keyboard));
-    // The state moves without an event: the status poll, a failed claim, a retry.
-    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
     let seconds = line.retry.unwrap_or_default().to_string();
     let hint = line.why.map(|key| app.tf(key, &[("seconds", &seconds), ("version", &drivers::pinned())]));
     let (text, color) = if line.driver { (app.t("keyboard.viaDriver"), theme::ACCENT) } else { (app.t("keyboard.viaSendInput"), theme::MUTED) };

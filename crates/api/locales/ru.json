@@ -16,6 +16,11 @@
     "source": "Исходный код доступен на {github}.",
     "close": "Закрыть"
   },
+  "service": {
+    "lost": "Связь со службой EasyRazer потеряна, переподключаюсь…",
+    "incompatible": "Служба EasyRazer другой версии ({version}); переустановите EasyRazer",
+    "medium": "Окно запущено без прав администратора, служба не примет от него изменения"
+  },
   "startup": {
     "failed": "EasyRazer не смог открыть окно: {error}",
     "glPack": "На Windows on ARM для OpenGL нужен пакет «OpenCL, OpenGL и Vulkan Compatibility Pack» из Microsoft Store. Открыть его страницу?"

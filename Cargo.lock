@@ -893,6 +893,7 @@ dependencies = [
 name = "easyrazer-ui"
 version = "0.0.0"
 dependencies = [
+ "easyrazer-api",
  "easyrazer-backend",
  "eframe",
  "egui",

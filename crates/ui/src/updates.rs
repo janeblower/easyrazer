@@ -1,10 +1,11 @@
 //! The update check: at start and once a day while it is on, or on request from Settings.
 //! hidshim is checked with it, in development builds too: its version is not the app's.
 
+use easyrazer_api::Api;
 use std::time::{Duration, Instant};
 
 use easyrazer_backend::api::{self, Link};
-use easyrazer_backend::{gamepad, updates};
+use easyrazer_backend::updates;
 use egui::{RichText, Stroke, Ui};
 
 use crate::app::App;
@@ -43,13 +44,13 @@ pub fn outcome(latest: Result<String, String>, current: &str) -> Outcome {
 }
 
 fn auto(app: &App) -> bool {
-    app.settings_view.as_ref().map_or_else(|| app.jobs.backend().settings().check_updates, |s| s.check_updates)
+    app.settings_view.as_ref().map_or_else(|| app.jobs.service().app_settings().is_ok_and(|s| s.check_updates), |s| s.check_updates)
 }
 
 /// Runs from the window's logic, in the tray too.
 pub fn tick(app: &mut App) {
     let release = updates::is_release(VERSION);
-    if !auto(app) || !(release || gamepad::AVAILABLE) || app.updates.checking {
+    if !auto(app) || !(release || crate::gamepad::available()) || app.updates.checking {
         return;
     }
     match app.updates.next.map(|t| t.saturating_duration_since(Instant::now())) {
@@ -68,8 +69,9 @@ fn run(app: &mut App, release: bool) {
         return;
     }
     app.updates.checking = true;
+    let pad = crate::gamepad::available();
     app.jobs.run(
-        move |_| (release.then(api::latest_release), gamepad::AVAILABLE.then(api::gamepad_driver_update)),
+        move |b| (release.then(api::latest_release), pad.then(|| b.gamepad_driver_update())),
         |app, (release, driver)| {
             let u = &mut app.updates;
             u.checking = false;

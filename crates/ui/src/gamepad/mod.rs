@@ -4,11 +4,11 @@ pub mod model;
 mod shape;
 pub mod tab;
 
+use easyrazer_api::Api;
 use std::time::{Duration, Instant};
 
-use easyrazer_backend::api;
-use easyrazer_backend::gamepad::drivers;
-use easyrazer_backend::gamepad::{Config, Input};
+use easyrazer_api::gamepad::{Config, DriverStatus, Input};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::app::{App, Section, Tab};
 use crate::dialogs::Dialog;
@@ -32,7 +32,7 @@ pub struct GamepadState {
     pub ready: bool,
     pub selected: Option<String>,
     pub input: Option<Input>,
-    pub driver: Option<drivers::Status>,
+    pub driver: Option<DriverStatus>,
     pub driver_op: Option<DriverOp>,
     /// A newer patch of the installed hidshim, from the update check.
     pub driver_update: Option<String>,
@@ -80,9 +80,20 @@ impl GamepadState {
     }
 }
 
+static AVAILABLE: AtomicBool = AtomicBool::new(false);
+
+/// The engine drives a virtual gamepad; known once the settings are read.
+pub fn available() -> bool {
+    AVAILABLE.load(Ordering::Relaxed)
+}
+
+pub fn set_available(on: bool) {
+    AVAILABLE.store(on, Ordering::Relaxed);
+}
+
 /// Every frame: keeps the live input and the driver status fresh while they are on screen.
 pub fn poll(app: &mut App) {
-    if !easyrazer_backend::gamepad::AVAILABLE {
+    if !available() {
         return;
     }
     let key = (app.keyboard.clone(), app.status.as_ref().and_then(|s| s.profile));
@@ -111,7 +122,7 @@ pub fn poll(app: &mut App) {
     }
     app.gamepad.polling = true;
     let worker_id = id.clone();
-    app.jobs.run(move |b| b.gamepad_input(&worker_id), move |app, r| {
+    app.jobs.run(move |b| b.gamepad_input(worker_id.clone()), move |app, r| {
         app.gamepad.polling = false;
         let delay = if r.is_ok() { POLL } else { POLL_AFTER_ERROR };
         if app.ours(Some(&id)) {
@@ -123,7 +134,7 @@ pub fn poll(app: &mut App) {
 }
 
 pub fn check_driver(app: &mut App) {
-    app.jobs.run(|_| api::gamepad_driver(), |app, r| match r {
+    app.jobs.run(|b| b.gamepad_driver(), |app, r| match r {
         Ok(s) => {
             if std::mem::take(&mut app.gamepad.verify_keyboard) {
                 app.gamepad.keyboard_stuck = crate::keypath::stuck_after_change(s.keyboard, s.installed);
@@ -154,9 +165,9 @@ pub fn change_driver(app: &mut App, op: DriverOp, replace: bool) {
     app.gamepad.keyboard_stuck = false;
     app.jobs.run(
         move |b| match op {
-            DriverOp::Install => api::install_gamepad_driver(replace),
+            DriverOp::Install => b.install_gamepad_driver(replace),
             DriverOp::Update => b.update_gamepad_driver(),
-            DriverOp::Uninstall => api::uninstall_gamepad_driver(),
+            DriverOp::Uninstall => b.uninstall_gamepad_driver(),
         },
         move |app, r| {
             match r {
@@ -178,7 +189,7 @@ pub fn set_boot(app: &mut App, on: bool) {
     }
     app.gamepad.boot_changing = true;
     app.gamepad.install_error = None;
-    app.jobs.run(move |_| api::set_gamepad_driver_boot(on), |app, r| {
+    app.jobs.run(move |b| b.set_gamepad_driver_boot(on), |app, r| {
         if let Err(e) = r {
             app.gamepad.install_error = Some(e);
         }
@@ -194,7 +205,7 @@ pub fn toggle(app: &mut App, enabled: bool) {
     let config = Config { enabled, ..app.gamepad.base.clone() };
     let worker_id = id.clone();
     let sent = config.clone();
-    app.jobs.run(move |b| b.set_gamepad_config(&worker_id, profile, sent), move |app, r| match r {
+    app.jobs.run(move |b| b.set_gamepad_config(worker_id.clone(), profile, sent), move |app, r| match r {
         Ok(()) if app.ours(Some(&id)) && app.loaded_profile == Some(profile) => {
             app.gamepad.base = config;
             if let Some(mut e) = app.gamepad.edit.clone() {

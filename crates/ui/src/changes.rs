@@ -1,5 +1,6 @@
 //! The parts of the app with edits of their own, shown and acted on together in the status bar.
 
+use easyrazer_api::Api;
 use crate::app::{App, Place};
 use crate::dialogs::Dialog;
 use crate::jobs::Done;
@@ -140,7 +141,7 @@ pub fn revert_all(app: &mut App) {
 
 /// Asks before a flash write unless the user turned the question off.
 pub fn write_all(app: &mut App) {
-    if app.jobs.backend().app_settings().confirm_write {
+    if app.jobs.service().app_settings().is_ok_and(|s| s.confirm_write) {
         app.dialogs.push(Dialog::ConfirmWrite { dont_ask: false });
     } else {
         write_from(app, 0);

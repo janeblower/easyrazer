@@ -1,5 +1,6 @@
 //! The profile menu: load, create, rename and manage the profiles of the shown keyboard.
 
+use easyrazer_api::Api;
 use egui::{RichText, Stroke, Ui};
 
 use crate::app::App;
@@ -84,7 +85,7 @@ pub fn menu(app: &mut App, ui: &mut Ui) {
                         let (id, name) = (p.id, m.draft.trim().to_string());
                         m.editing = None;
                         if !name.is_empty() && !taken {
-                            app.profile_op(move |b, kb| b.rename_profile(kb, id, &name));
+                            app.profile_op(move |b, kb| b.rename_profile(kb, id, name));
                         }
                     }
                 } else {

@@ -1,5 +1,6 @@
 //! Questions the window asks over everything else, one at a time.
 
+use easyrazer_api::Api;
 use easyrazer_backend::settings::CloseAction;
 use egui::RichText;
 
@@ -66,7 +67,7 @@ fn ask(app: &mut App, ctx: &egui::Context, d: Dialog) -> Option<Dialog> {
                 Answer::Cancel => {}
                 Answer::Pick(action) => {
                     // The choice still applies this session even if it could not be saved.
-                    if remember && let Err(e) = app.jobs.backend().set_close_action(action) {
+                    if remember && let Err(e) = app.jobs.service().set_close_action(action) {
                         app.show_error(e);
                     }
                     if action == CloseAction::Tray { app.hide(ctx) } else { app.quit(ctx) }
@@ -96,7 +97,7 @@ fn ask(app: &mut App, ctx: &egui::Context, d: Dialog) -> Option<Dialog> {
             match a {
                 Answer::Open => return Some(Dialog::ConfirmWrite { dont_ask }),
                 Answer::Pick(true) => {
-                    if dont_ask && let Err(e) = app.jobs.backend().set_confirm_write(false) {
+                    if dont_ask && let Err(e) = app.jobs.service().set_confirm_write(false) {
                         app.message = e;
                     }
                     changes::write_from(app, 0);
@@ -168,7 +169,7 @@ fn ask(app: &mut App, ctx: &egui::Context, d: Dialog) -> Option<Dialog> {
                 Answer::Pick(on) => {
                     // Any answer is final; a failed registry write leaves the question open.
                     let answered = if on { app.set_autostart(true) } else { Ok(()) };
-                    if let Err(e) = answered.and_then(|()| app.jobs.backend().autostart_offered()) {
+                    if let Err(e) = answered.and_then(|()| app.jobs.service().autostart_offered()) {
                         app.show_error(e);
                     }
                 }
