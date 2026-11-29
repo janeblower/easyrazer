@@ -22,6 +22,19 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked --no-default-features --features easyrazer-ui/glow
       - run: cargo test --workspace --locked
       - run: cargo test --locked -p easyrazer-backend -p easyrazer-ui --no-default-features --features easyrazer-ui/glow
+      # The service builds in the hidshim drivers of the release its hidshim tag names.
+      - name: hidshim drivers
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(sed -n 's/^hidshim = .*tag = "\([^"]*\)".*/\1/p' crates/backend/Cargo.toml)
+          dir="$RUNNER_TEMP/hidshim"
+          gh release download "$tag" --repo janeblower/hidshim --pattern hidshim-drivers.zip --pattern SHA256SUMS --dir "$dir"
+          (cd "$dir" && grep ' \*\?hidshim-drivers.zip$' SHA256SUMS | sha256sum -c -)
+          unzip -q "$dir/hidshim-drivers.zip" -d "$dir/drivers"
+          echo "HIDSHIM_DRIVER_DIR=$dir/drivers" >> "$GITHUB_ENV"
+      - run: cargo clippy -p easyrazer-service --features drivers --all-targets --locked
       - run: cargo run --locked -p easyrazer-licenses -- LICENSES.txt
       - uses: actions/upload-artifact@v7
         with:

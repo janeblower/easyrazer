@@ -107,25 +107,8 @@ pub fn key_path() -> Option<KeyPath> {
     crate::hidout::current_path()
 }
 
-pub fn gamepad_driver() -> Result<gamepad::drivers::Status, String> {
+pub fn driver_status() -> Result<gamepad::drivers::Status, String> {
     gamepad::drivers::status()
-}
-
-pub fn install_gamepad_driver(replace: bool) -> Result<(), String> {
-    gamepad::drivers::install(replace)
-}
-
-pub fn set_gamepad_driver_boot(on: bool) -> Result<(), String> {
-    gamepad::drivers::set_boot(on)
-}
-
-pub fn uninstall_gamepad_driver() -> Result<(), String> {
-    gamepad::drivers::uninstall()
-}
-
-/// A newer hidshim patch than the installed one.
-pub fn gamepad_driver_update() -> Result<Option<String>, String> {
-    gamepad::drivers::available_update()
 }
 
 impl Backend {
@@ -575,12 +558,20 @@ impl Backend {
         Ok(lock(&dev).gamepad_input())
     }
 
-    /// Updates hidshim with every pad closed and opens them again afterwards: the update
-    /// removes an open pad from under its holder.
-    pub fn update_gamepad_driver(&self) -> Result<(), String> {
+    /// Installs or removes the drivers with every pad closed and opens them again afterwards:
+    /// either removes an open pad from under its holder.
+    pub fn install_drivers(&self, replace_legacy: bool) -> Result<(), String> {
+        self.with_pads_held(|hold| gamepad::drivers::install(replace_legacy, hold))
+    }
+
+    pub fn uninstall_drivers(&self) -> Result<(), String> {
+        self.with_pads_held(|hold| gamepad::drivers::uninstall(hold))
+    }
+
+    fn with_pads_held(&self, change: impl FnOnce(&dyn Fn()) -> Result<(), String>) -> Result<(), String> {
         let pads: Vec<_> = self.boards.all().into_iter().map(|(_, d)| lock(&d).gamepad()).collect();
         let each = |f: fn(&mut gamepad::Runtime)| pads.iter().for_each(|p| f(&mut p.lock().unwrap_or_else(|e| e.into_inner())));
-        let result = gamepad::drivers::update(|| each(gamepad::Runtime::hold));
+        let result = change(&|| each(gamepad::Runtime::hold));
         each(gamepad::Runtime::resume);
         result
     }

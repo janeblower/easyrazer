@@ -269,28 +269,16 @@ impl Handler for Service {
         self.backend.gamepad_input(&id)
     }
 
-    fn gamepad_driver(&self, _: &Peer) -> R<DriverStatus> {
-        api::gamepad_driver()
+    fn driver_status(&self, _: &Peer) -> R<DriverStatus> {
+        api::driver_status()
     }
 
-    fn install_gamepad_driver(&self, _: &Peer, replace: bool) -> R<()> {
-        api::install_gamepad_driver(replace)
+    fn install_drivers(&self, _: &Peer, replace_legacy: bool) -> R<()> {
+        self.backend.install_drivers(replace_legacy)
     }
 
-    fn set_gamepad_driver_boot(&self, _: &Peer, on: bool) -> R<()> {
-        api::set_gamepad_driver_boot(on)
-    }
-
-    fn uninstall_gamepad_driver(&self, _: &Peer) -> R<()> {
-        api::uninstall_gamepad_driver()
-    }
-
-    fn gamepad_driver_update(&self, _: &Peer) -> R<Option<String>> {
-        api::gamepad_driver_update()
-    }
-
-    fn update_gamepad_driver(&self, _: &Peer) -> R<()> {
-        self.backend.update_gamepad_driver()
+    fn uninstall_drivers(&self, _: &Peer) -> R<()> {
+        self.backend.uninstall_drivers()
     }
 
     fn set_dev_mode(&self, _: &Peer, on: bool) -> R<()> {

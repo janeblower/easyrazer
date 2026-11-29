@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 use easyrazer_api::Api;
 use easyrazer_api::dto::KeyPath;
 use easyrazer_backend::api::AppSettings;
-use easyrazer_backend::gamepad::drivers;
 use easyrazer_backend::i18n;
 use easyrazer_backend::settings::CloseAction;
 use egui::{RichText, Stroke, Ui};
@@ -214,7 +213,7 @@ fn key_path_row(app: &App, ui: &mut Ui) {
     let driver = app.gamepad.driver.as_ref();
     let line = crate::keypath::describe(path, driver.is_some_and(|d| d.installed), driver.map(|d| d.keyboard));
     let seconds = line.retry.unwrap_or_default().to_string();
-    let hint = line.why.map(|key| app.tf(key, &[("seconds", &seconds), ("version", &drivers::pinned())]));
+    let hint = line.why.map(|key| app.tf(key, &[("seconds", &seconds)]));
     let (text, color) = if line.driver { (app.t("keyboard.viaDriver"), theme::ACCENT) } else { (app.t("keyboard.viaSendInput"), theme::MUTED) };
     row(ui, &app.t("keyboard.path"), hint.as_deref(), WIDE, |ui| {
         ui.label(RichText::new(text).color(color));
@@ -224,24 +223,20 @@ fn key_path_row(app: &App, ui: &mut Ui) {
 fn driver_group(app: &mut App, ui: &mut Ui) {
     let status = app.gamepad.driver.clone();
     let op = app.gamepad.driver_op;
-    let outdated = app.gamepad.outdated().map(str::to_string);
-    let state = match (op, &status, &outdated) {
-        (Some(DriverOp::Install), _, _) => app.t("gamepad.installing"),
-        (Some(DriverOp::Update), _, _) => app.t("gamepad.updating"),
-        (Some(DriverOp::Uninstall), _, _) => app.t("gamepad.uninstalling"),
-        (None, None, _) => app.t("gamepad.checkingDriver"),
-        (None, _, Some(v)) => app.tf("gamepad.driverOutdatedShort", &[("version", v)]),
-        (None, Some(d), None) => app.t(if d.installed { "gamepad.driverInstalled" } else { "gamepad.driverNotInstalled" }),
+    let manageable = app.gamepad.manageable();
+    let state = match (op, &status) {
+        (Some(DriverOp::Install), _) => app.t("gamepad.installing"),
+        (Some(DriverOp::Uninstall), _) => app.t("gamepad.uninstalling"),
+        (None, None) => app.t("gamepad.checkingDriver"),
+        (None, Some(d)) => app.t(if d.installed { "gamepad.driverInstalled" } else { "gamepad.driverNotInstalled" }),
     };
     let installed = status.as_ref().is_some_and(|d| d.installed);
-    let version = status.as_ref().and_then(|d| d.version.clone()).filter(|_| outdated.is_none()).map(|v| format!(" {v}")).unwrap_or_default();
     ui.separator();
     ui.horizontal(|ui| {
-        ui.label(format!("hidshim{version}"));
+        ui.label("hidshim");
         let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
         ui.painter().circle_filled(dot.center(), 4.0, if installed { theme::ACCENT } else { theme::MUTED });
-        let color = if outdated.is_some() { theme::WARN } else if installed { theme::ACCENT } else { theme::MUTED };
-        ui.label(RichText::new(state).small().color(color));
+        ui.label(RichText::new(state).small().color(if installed { theme::ACCENT } else { theme::MUTED }));
         if op.is_some() {
             ui.spinner();
         }
@@ -249,57 +244,35 @@ fn driver_group(app: &mut App, ui: &mut Ui) {
     let keyboard = status
         .as_ref()
         .filter(|_| op.is_none())
-        .and_then(|d| crate::keypath::driver_line(d.keyboard, d.installed, outdated.is_some(), app.gamepad.keyboard_stuck));
+        .and_then(|d| crate::keypath::driver_line(d.keyboard, d.installed, d.manageable, app.gamepad.keyboard_stuck));
     if let Some(line) = &keyboard {
         let color = match (line.warn, line.text) {
             (true, _) => theme::WARN,
             (_, "keyboard.driverReady") => theme::ACCENT,
             _ => theme::MUTED,
         };
-        let text = app.tf(line.text, &[("version", &drivers::pinned())]);
-        ui.label(RichText::new(format!("{}: {text}", app.t("keyboard.driver"))).small().color(color));
+        ui.label(RichText::new(format!("{}: {}", app.t("keyboard.driver"), app.t(line.text))).small().color(color));
     }
     let action = keyboard.map_or(Action::None, |l| l.action);
-    ui.add(egui::Label::new(RichText::new(app.t("settings.hints.driver")).small().color(theme::MUTED)).wrap());
+    let hint = app.t(if manageable { "settings.hints.driver" } else { "gamepad.viaInstaller" });
+    ui.add(egui::Label::new(RichText::new(hint).small().color(theme::MUTED)).wrap());
     if status.as_ref().is_some_and(|d| d.legacy) {
         ui.label(RichText::new(app.t("gamepad.legacyInstalled")).small().color(theme::WARN));
     }
-    let update = app.gamepad.update().map(str::to_string);
-    if let Some(v) = &update {
-        ui.label(RichText::new(app.tf("gamepad.updateAvailable", &[("version", v)])).small().color(theme::ACCENT));
-    }
-    // Under the text: half a window is too narrow for both buttons beside it.
-    ui.horizontal(|ui| {
-        if outdated.is_some() {
-            let b = egui::Button::image_and_text(icons::image(Icon::shield, 16.0, theme::INK), RichText::new(app.t("gamepad.update")).color(theme::INK).strong()).fill(theme::ACCENT);
-            if ui.add_enabled(op.is_none(), b).clicked() {
-                gamepad::install(app);
+    if manageable {
+        // Under the text: half a window is too narrow for both buttons beside it.
+        ui.horizontal(|ui| {
+            if action == Action::InstallKeyboard && widgets::primary(ui, app.t("keyboard.install"), op.is_none()).clicked() {
+                gamepad::change_driver(app, DriverOp::Install, false);
             }
-        }
-        // The update that brings the keyboard does not wait for the update check; one the app
-        // cannot work with at all has its own button above.
-        let adds_keyboard = action == Action::Update;
-        if (update.is_some() || adds_keyboard) && widgets::primary(ui, app.t("gamepad.updatePatch"), op.is_none()).clicked() {
-            gamepad::change_driver(app, DriverOp::Update, false);
-        }
-        if action == Action::InstallKeyboard && widgets::primary(ui, app.t("keyboard.install"), op.is_none()).clicked() {
-            gamepad::change_driver(app, DriverOp::Install, false);
-        }
-        let label = app.t(if installed { "gamepad.uninstall" } else { "gamepad.install" });
-        let b = egui::Button::image_and_text(icons::image(Icon::shield, 16.0, theme::TEXT), label);
-        if ui.add_enabled(status.is_some() && op.is_none(), b).clicked() {
-            if installed {
-                app.dialogs.push(Dialog::UninstallDriver);
-            } else {
-                gamepad::install(app);
-            }
-        }
-    });
-    if let Some(boot) = status.as_ref().and_then(|d| d.boot) {
-        let busy = app.gamepad.boot_changing || op.is_some();
-        row(ui, &app.t("settings.driverBoot"), Some(&app.t("settings.hints.driverBoot")), SWITCH, |ui| {
-            if let Some(on) = switch(ui, boot, !busy) {
-                gamepad::set_boot(app, on);
+            let label = app.t(if installed { "gamepad.uninstall" } else { "gamepad.install" });
+            let b = egui::Button::image_and_text(icons::image(Icon::shield, 16.0, theme::TEXT), label);
+            if ui.add_enabled(status.is_some() && op.is_none(), b).clicked() {
+                if installed {
+                    app.dialogs.push(Dialog::UninstallDriver);
+                } else {
+                    gamepad::install(app);
+                }
             }
         });
     }

@@ -25,3 +25,6 @@ default = ["gamepad", "keyboard"]
 gamepad = ["dep:hidshim"]
 # Typing through hidshim's virtual keyboard instead of SendInput, where it can be opened.
 keyboard = ["dep:hidshim"]
+# The hidshim driver packages built in, which the service installs, restores and removes.
+# Needs HIDSHIM_DRIVER_DIR pointing at an unpacked hidshim-drivers.zip of the hidshim tag.
+drivers = ["gamepad", "keyboard", "hidshim/install"]

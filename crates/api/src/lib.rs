@@ -499,10 +499,9 @@ mod reply_tests {
         round_trip(DriverStatus {
             installed: true,
             ready: false,
-            version: Some("0.5.0".into()),
             legacy: false,
-            boot: None,
-            keyboard: KeyboardDriver::Outdated,
+            keyboard: KeyboardDriver::Missing,
+            manageable: true,
         });
         round_trip(Input {
             depth: vec![7; 256],

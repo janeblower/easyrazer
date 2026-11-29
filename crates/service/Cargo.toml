@@ -10,3 +10,8 @@ easyrazer-backend = { path = "../backend" }
 serde_json = "1"
 windows-service = "0.8"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Com", "Win32_System_Console", "Win32_UI_Shell", "Win32_System_Threading", "Win32_System_RemoteDesktop"] }
+
+[features]
+# The hidshim driver packages built in, so the service installs and restores them itself.
+# Needs HIDSHIM_DRIVER_DIR pointing at an unpacked hidshim-drivers.zip of the hidshim tag.
+drivers = ["easyrazer-backend/drivers"]

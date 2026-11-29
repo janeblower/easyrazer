@@ -13,15 +13,14 @@ pub struct Line {
     pub retry: Option<u64>,
 }
 
-/// `installed` and `keyboard` are what the hidshim status says; knowing it is outdated or
-/// lacks only the keyboard is a clearer reason than "not installed".
+/// `installed` and `keyboard` are what the hidshim status says; knowing it lacks only the
+/// keyboard is a clearer reason than "not installed".
 pub fn describe(path: KeyPath, installed: bool, keyboard: Option<KeyboardDriver>) -> Line {
     let (why, retry) = match path {
         KeyPath::Driver => return Line { driver: true, why: None, retry: None },
         KeyPath::SendInput(KeyPathWhy::Checking) => ("keyboard.why.checking", None),
         KeyPath::SendInput(KeyPathWhy::NotInstalled) => match keyboard {
-            Some(KeyboardDriver::Outdated) => ("keyboard.why.outdated", None),
-            _ if installed => ("keyboard.why.noKeyboard", None),
+            Some(KeyboardDriver::Missing) if installed => ("keyboard.why.noKeyboard", None),
             _ => ("keyboard.why.noDriver", None),
         },
         KeyPath::SendInput(KeyPathWhy::NeedsAdmin) => ("keyboard.why.needsAdmin", None),
@@ -33,9 +32,8 @@ pub fn describe(path: KeyPath, installed: bool, keyboard: Option<KeyboardDriver>
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
-    /// Nothing to press, or the main update button covers it.
+    /// Nothing to press here.
     None,
-    Update,
     InstallKeyboard,
 }
 
@@ -47,16 +45,13 @@ pub struct DriverLine {
     pub action: Action,
 }
 
-/// `unsupported` is the pad's hidshim being too old for the app at all: the main update button
-/// shows then and takes the keyboard along. `stuck` is a keyboard that stayed missing after an
-/// install, which pressing the same button again would not fix.
-pub fn driver_line(keyboard: KeyboardDriver, installed: bool, unsupported: bool, stuck: bool) -> Option<DriverLine> {
-    let line = |text, warn, action| Some(DriverLine { text, warn, action: if unsupported { Action::None } else { action } });
+/// `manageable` is whether the engine installs the drivers at all; `stuck` is a keyboard that
+/// stayed missing after an install, which pressing the same button again would not fix.
+pub fn driver_line(keyboard: KeyboardDriver, installed: bool, manageable: bool, stuck: bool) -> Option<DriverLine> {
+    let line = |text, warn, action| Some(DriverLine { text, warn, action: if manageable { action } else { Action::None } });
     match keyboard {
         KeyboardDriver::Unavailable => None,
         KeyboardDriver::Ready => line("keyboard.driverReady", false, Action::None),
-        KeyboardDriver::Outdated => line("keyboard.driverOutdated", true, Action::Update),
-        KeyboardDriver::Manual => line("keyboard.driverManual", false, Action::None),
         KeyboardDriver::Missing if !installed => line("keyboard.driverMissing", false, Action::None),
         KeyboardDriver::Missing if stuck => line("keyboard.driverStuck", true, Action::None),
         KeyboardDriver::Missing => line("keyboard.driverMissing", false, Action::InstallKeyboard),
@@ -65,7 +60,7 @@ pub fn driver_line(keyboard: KeyboardDriver, installed: bool, unsupported: bool,
 
 /// After an install or update the keyboard is still not there.
 pub fn stuck_after_change(keyboard: KeyboardDriver, installed: bool) -> bool {
-    installed && matches!(keyboard, KeyboardDriver::Missing | KeyboardDriver::Outdated)
+    installed && keyboard == KeyboardDriver::Missing
 }
 
 #[cfg(test)]
@@ -86,7 +81,6 @@ mod tests {
     fn the_reason_follows_what_is_installed() {
         let missing = send(KeyPathWhy::NotInstalled);
         let why = |installed, k| describe(missing, installed, k).why;
-        assert_eq!(why(true, Some(KeyboardDriver::Outdated)), Some("keyboard.why.outdated"));
         assert_eq!(why(true, Some(KeyboardDriver::Missing)), Some("keyboard.why.noKeyboard"));
         assert_eq!(why(false, Some(KeyboardDriver::Missing)), Some("keyboard.why.noDriver"));
         assert_eq!(why(false, None), Some("keyboard.why.noDriver"));
@@ -108,7 +102,7 @@ mod tests {
 
     #[test]
     fn a_missing_keyboard_is_installed_once() {
-        let action = |stuck| driver_line(KeyboardDriver::Missing, true, false, stuck).unwrap();
+        let action = |stuck| driver_line(KeyboardDriver::Missing, true, true, stuck).unwrap();
         assert_eq!(action(false).action, Action::InstallKeyboard);
         let stuck = action(true);
         assert_eq!((stuck.text, stuck.action), ("keyboard.driverStuck", Action::None));
@@ -117,9 +111,9 @@ mod tests {
     }
 
     #[test]
-    fn by_hand_or_without_hidshim_there_is_no_button() {
-        assert_eq!(driver_line(KeyboardDriver::Manual, true, false, false).unwrap().action, Action::None);
-        assert_eq!(driver_line(KeyboardDriver::Missing, false, false, false).unwrap().action, Action::None);
+    fn without_hidshim_or_a_service_to_install_it_there_is_no_button() {
+        assert_eq!(driver_line(KeyboardDriver::Missing, false, true, false).unwrap().action, Action::None);
+        assert_eq!(driver_line(KeyboardDriver::Missing, true, false, false).unwrap().action, Action::None);
     }
 
     #[test]
@@ -127,9 +121,4 @@ mod tests {
         assert_eq!(driver_line(KeyboardDriver::Unavailable, true, false, false), None);
     }
 
-    #[test]
-    fn an_unsupported_hidshim_gets_only_the_main_update() {
-        assert_eq!(driver_line(KeyboardDriver::Outdated, true, true, false).unwrap().action, Action::None);
-        assert_eq!(driver_line(KeyboardDriver::Outdated, true, false, false).unwrap().action, Action::Update);
-    }
 }

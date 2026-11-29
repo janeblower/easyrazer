@@ -90,13 +90,12 @@ api! {
     high fn set_gamepad_config(id: String, profile: u32, config: Config) -> ();
     /// Key depth the pad sees; only for a window on the console's desktop.
     high fn gamepad_input(id: String) -> Input;
-    high fn gamepad_driver() -> DriverStatus;
-    high fn install_gamepad_driver(replace: bool) -> ();
-    high fn set_gamepad_driver_boot(on: bool) -> ();
-    high fn uninstall_gamepad_driver() -> ();
-    /// A newer hidshim patch than the installed one.
-    high fn gamepad_driver_update() -> Option<String>;
-    high fn update_gamepad_driver() -> ();
+    /// The hidshim drivers of the pad and the keyboard.
+    high fn driver_status() -> DriverStatus;
+    /// Installs the drivers built into the service, or brings them up to date;
+    /// `replace_legacy` removes HIDMaestro first.
+    high fn install_drivers(replace_legacy: bool) -> ();
+    high fn uninstall_drivers() -> ();
 
     high fn set_dev_mode(on: bool) -> ();
     high fn set_dev_log_size(size: usize) -> ();
@@ -320,12 +319,11 @@ mod tests {
                 config,
             },
             gamepad_input { id: id() },
-            gamepad_driver {},
-            install_gamepad_driver { replace: true },
-            set_gamepad_driver_boot { on: true },
-            uninstall_gamepad_driver {},
-            gamepad_driver_update {},
-            update_gamepad_driver {},
+            driver_status {},
+            install_drivers {
+                replace_legacy: true,
+            },
+            uninstall_drivers {},
             set_dev_mode { on: true },
             set_dev_log_size { size: 20_000 },
             set_dev_panel { panel },

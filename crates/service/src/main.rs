@@ -10,7 +10,7 @@ mod sys;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: easyrazer-service <run|--console|install|uninstall|start|stop|ping>";
+const USAGE: &str = "usage: easyrazer-service <run|--console|install|uninstall|start|stop|ping|drivers <install|uninstall|restore>>";
 
 fn main() -> ExitCode {
     let command = std::env::args().nth(1);
@@ -22,11 +22,13 @@ fn main() -> ExitCode {
         Some("start") => scm::start(),
         Some("stop") => scm::stop(),
         Some("ping") => ping(),
-        // The elevated helper a console run without administrator rights starts for drivers.
-        Some(action) if action.starts_with("--gamepad-") => {
-            let args: Vec<String> = std::env::args().skip(2).collect();
-            easyrazer_backend::gamepad::driver_helper(action, &args).map_err(std::io::Error::other)
-        }
+        Some("drivers") => match drivers(std::env::args().nth(2).as_deref()) {
+            Some(result) => result.map_err(std::io::Error::other),
+            None => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+        },
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -39,6 +41,18 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The hidshim drivers built into this program, for the installer: run with the service
+/// stopped, so no pad or keyboard is open.
+fn drivers(action: Option<&str>) -> Option<Result<(), String>> {
+    use easyrazer_backend::gamepad::drivers;
+    Some(match action? {
+        "install" => drivers::install(false, || {}),
+        "uninstall" => drivers::uninstall(|| {}),
+        "restore" => drivers::restore(),
+        _ => return None,
+    })
 }
 
 /// Checks the installed service answers, at which level it sees this process, and that it

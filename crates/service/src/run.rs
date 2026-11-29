@@ -96,6 +96,19 @@ fn start_backend(
     Backend::new().map_err(io::Error::other)
 }
 
+/// Brings back the pads Windows dropped on restart and the keyboard's devnodes, before the
+/// engine looks for them; nothing where the drivers are not installed.
+fn restore_drivers() {
+    use easyrazer_backend::gamepad::drivers;
+    if !drivers::manageable() {
+        return info!("drivers are not built in or not ours to restore here");
+    }
+    match drivers::restore() {
+        Ok(()) => info!("drivers restored"),
+        Err(e) => error!("cannot restore the drivers: {e}"),
+    }
+}
+
 /// The name is held by someone else: an earlier instance still closing, or a squatter.
 fn name_taken(e: &io::Error) -> bool {
     [ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY]
@@ -158,6 +171,7 @@ fn serve(
     let pump = Pump::start(events, Arc::downgrade(&server), live.clone()).inspect_err(|e| {
         error!("cannot start the event hub: {e}");
     })?;
+    restore_drivers();
     backend.start(false);
     info!("serving {PIPE_NAME}");
     for control in controls {

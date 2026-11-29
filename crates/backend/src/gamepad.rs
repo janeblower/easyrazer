@@ -10,13 +10,11 @@ use std::io;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 #[cfg(feature = "gamepad")]
-mod process;
-#[cfg(feature = "gamepad")]
 pub mod drivers;
 #[cfg(not(feature = "gamepad"))]
 mod absent;
 #[cfg(not(feature = "gamepad"))]
-pub use absent::{Runtime, driver_helper, drivers};
+pub use absent::{Runtime, drivers};
 
 /// This build drives a virtual gamepad.
 pub const AVAILABLE: bool = cfg!(feature = "gamepad");
@@ -113,8 +111,8 @@ impl Runtime {
         Self { config: Config::default(), profile: 0, depth: [0; 256], session: None, pending: None, error: None, held: false, open: Gamepad::open }
     }
 
-    /// Opens the pad when it is enabled. `request` means the user just turned it on, which may
-    /// ask for elevation to bring the pad back, as after a reboot.
+    /// Opens the pad when it is enabled. `request` means the user just turned it on, which
+    /// brings the pad back where Windows dropped it, as after a reboot.
     pub fn configure(&mut self, profile: u32, config: Config, request: bool) {
         self.check();
         if self.config != config || self.profile != profile {
@@ -136,7 +134,7 @@ impl Runtime {
                 self.error = None;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound && request => {
-                self.pending = Some(drivers::restore());
+                self.pending = Some(drivers::restore_pad());
                 self.error = None;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -221,11 +219,6 @@ impl Runtime {
         self.check();
         Input { depth: self.depth.to_vec(), running: self.session.is_some(), error: self.error.clone() }
     }
-}
-
-#[cfg(feature = "gamepad")]
-pub fn driver_helper(action: &str, args: &[String]) -> Result<(), String> {
-    process::driver_helper(action, args)
 }
 
 #[cfg(all(test, feature = "gamepad"))]
@@ -321,7 +314,7 @@ mod editor_tests {
         assert_eq!(runtime.input().depth, vec![0; 256]);
         runtime.configure(2, Config { enabled: true, bindings: Default::default(), ..Default::default() }, false);
         assert!(runtime.input().error.is_some());
-        assert!(runtime.pending.is_none(), "only a request may ask for elevation");
+        assert!(runtime.pending.is_none(), "only a request brings the pad back");
         runtime.configure(2, Config::default(), false);
         assert!(runtime.input().error.is_none());
     }
