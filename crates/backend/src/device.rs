@@ -1006,6 +1006,11 @@ impl Device {
         }
     }
 
+    /// Brings the engine in line with `set_parked`.
+    pub fn park_changed(&mut self) {
+        self.sync_engine();
+    }
+
     /// The engine claimed the virtual keyboard or let it go; returns whether it types through it.
     pub fn keyboard_driver_changed(&mut self) -> bool {
         if self.blocked {
@@ -1032,7 +1037,7 @@ impl Device {
         if self.engine.as_ref().is_some_and(|e| !e.alive()) {
             self.engine = None;
         }
-        if self.synapse || self.input_blocked() || !self.data().driver_mode || !self.may_write() {
+        if parked() || self.synapse || self.input_blocked() || !self.data().driver_mode || !self.may_write() {
             self.stop_engine();
             return;
         }
@@ -1073,7 +1078,7 @@ impl Device {
 
     /// Stops the engine and hands typing back to the firmware, unless Synapse owns the keyboard now.
     pub fn stop_engine(&mut self) {
-        if !self.blocked || !self.gamepad_config().enabled || self.synapse || !self.data().driver_mode || !self.may_write() {
+        if parked() || !self.blocked || !self.gamepad_config().enabled || self.synapse || !self.data().driver_mode || !self.may_write() {
             self.gamepad.lock().unwrap_or_else(|e| e.into_inner()).stop();
         }
         let Some(engine) = self.engine.take() else { return };
@@ -1296,6 +1301,18 @@ pub fn set_send_input(allowed: bool) {
 
 pub fn send_input_allowed() -> bool {
     SEND_INPUT.load(Ordering::Relaxed)
+}
+
+static PARKED: AtomicBool = AtomicBool::new(false);
+
+/// Keeps every keyboard in hardware mode, its pad off, while nobody is logged on at the console;
+/// returns whether that changed.
+pub fn set_parked(parked: bool) -> bool {
+    PARKED.swap(parked, Ordering::Relaxed) != parked
+}
+
+fn parked() -> bool {
+    PARKED.load(Ordering::Relaxed)
 }
 
 /// Last resort when the process is going down: a keyboard left in driver mode types nothing.

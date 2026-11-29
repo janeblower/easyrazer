@@ -157,6 +157,18 @@ impl Backend {
         std::thread::spawn(move || me.watch(ready));
     }
 
+    /// Hands the keyboards to their firmware while `parked`, as before anyone logs on at the
+    /// console, and back to driver mode by their settings after. Returns whether that changed.
+    pub fn set_parked(&self, parked: bool) -> bool {
+        if !device::set_parked(parked) {
+            return false;
+        }
+        for (_, d) in self.boards.all() {
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| lock(&d).park_changed()));
+        }
+        true
+    }
+
     fn watch_focus(self: &Arc<Self>) {
         if !device::send_input_allowed() {
             return;
