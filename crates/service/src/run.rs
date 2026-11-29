@@ -5,6 +5,7 @@ use crate::desktop::Desktop;
 use crate::hub::Pump;
 use crate::launch::Launcher;
 use crate::tray::Trays;
+use crate::update::{self, Updater};
 use easyrazer_api::{PIPE_NAME, SERVICE_NAME, Server};
 use easyrazer_backend::serve::{Service, Shell};
 use easyrazer_backend::{Backend, device, settings};
@@ -115,7 +116,7 @@ fn park(backend: &Backend, parked: Option<bool>) {
 
 /// What the clients may ask of the service beyond the engine: a window, the tray, and the
 /// tray helper's reports.
-fn shell(launcher: &Arc<Launcher>, trays: Option<Arc<Trays>>) -> Shell {
+fn shell(launcher: &Arc<Launcher>, trays: Option<Arc<Trays>>, updater: Arc<Updater>) -> Shell {
     let opens = launcher.clone();
     let (opened, ensure, quit, helper, gone) = (
         trays.clone(),
@@ -161,6 +162,7 @@ fn shell(launcher: &Arc<Launcher>, trays: Option<Arc<Trays>>) -> Shell {
                 trays.gone(peer);
             }
         }),
+        install_update: Box::new(move |peer| updater.start(peer)),
     }
 }
 
@@ -252,6 +254,7 @@ fn serve(
     if let Some(running) = running.take() {
         running();
     }
+    let updater = Updater::new(data.as_deref().filter(|_| !console));
     let (backend, events) = start_backend(data, console).inspect_err(|e| {
         error!("cannot start the engine: {e}");
     })?;
@@ -270,11 +273,12 @@ fn serve(
         Box::new(move |peer| sees.sees_input(peer)),
         |line| info!("{line}"),
     )
-    .with_shell(shell(&launcher, trays.clone()));
+    .with_shell(shell(&launcher, trays.clone(), updater.clone()));
     let server = Arc::new(claimed.serve(VERSION, Arc::new(service)).inspect_err(|e| {
         error!("cannot serve {PIPE_NAME}: {e}");
     })?);
     launcher.attach(Arc::downgrade(&server));
+    updater.attach(Arc::downgrade(&server));
     if let Some(trays) = &trays {
         trays.attach(Arc::downgrade(&server));
         let all = trays.clone();
@@ -283,6 +287,7 @@ fn serve(
     let pump = Pump::start(events, Arc::downgrade(&server), live.clone()).inspect_err(|e| {
         error!("cannot start the event hub: {e}");
     })?;
+    update::reopen_window(&updater, launcher.clone());
     restore_then_start(backend.clone());
     info!("serving {PIPE_NAME}");
     for control in controls {

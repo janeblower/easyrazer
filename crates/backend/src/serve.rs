@@ -25,6 +25,7 @@ pub struct Shell {
     pub tray_quit: Box<EnsureTray>,
     pub helper: Box<OnHelper>,
     pub gone: Box<dyn Fn(&Peer) + Send + Sync>,
+    pub install_update: Box<EnsureTray>,
 }
 
 type OpenWindow = dyn Fn(&Peer) -> Result<WindowOpened, String> + Send + Sync;
@@ -358,6 +359,13 @@ impl Handler for Service {
 
     fn uninstall_drivers(&self, _: &Peer) -> R<()> {
         self.backend.uninstall_drivers()
+    }
+
+    fn install_update(&self, peer: &Peer) -> R<()> {
+        match &self.shell {
+            Some(shell) => (shell.install_update)(peer),
+            None => Err("no service to update".into()),
+        }
     }
 
     fn set_dev_mode(&self, _: &Peer, on: bool) -> R<()> {

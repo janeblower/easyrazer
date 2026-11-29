@@ -16,6 +16,11 @@ pub fn logs(root: &Path) -> PathBuf {
     root.join("logs")
 }
 
+/// Installers of updates; inside `root`, so only SYSTEM and administrators write there.
+pub fn updates(root: &Path) -> PathBuf {
+    root.join("updates")
+}
+
 const ATTEMPTS: u32 = 10;
 
 /// Where the data went and what was moved out of the way.

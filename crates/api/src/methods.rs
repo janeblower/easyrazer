@@ -79,6 +79,10 @@ api! {
     high fn app_settings() -> AppSettings;
     high fn set_confirm_write(on: bool) -> ();
     high fn set_check_updates(on: bool) -> ();
+    /// Installs the latest release: the service itself looks it up on GitHub, takes the
+    /// installer of its own architecture, checks it against the release's `SHA256SUMS` and
+    /// runs it. Returns once the update has begun; progress comes as `Event::Update`.
+    high fn install_update() -> ();
     high fn set_watch_synapse(on: bool) -> ();
     high fn set_wheel_volume(on: bool) -> ();
     high fn set_unverified_writes(on: bool) -> ();
@@ -290,6 +294,7 @@ mod tests {
             app_settings {},
             set_confirm_write { on: false },
             set_check_updates { on: true },
+            install_update {},
             set_watch_synapse { on: true },
             set_wheel_volume { on: false },
             set_unverified_writes { on: true },

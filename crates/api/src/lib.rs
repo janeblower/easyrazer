@@ -184,6 +184,8 @@ pub enum Event {
     Shutdown {
         update: bool,
     },
+    /// Progress of `install_update`.
+    Update(dto::UpdateStage),
 }
 
 impl Event {
@@ -597,6 +599,8 @@ mod reply_tests {
             Event::Error("e".into()),
             Event::Activate,
             Event::Shutdown { update: true },
+            Event::Update(dto::UpdateStage::Downloading { done: 5, total: 10 }),
+            Event::Update(dto::UpdateStage::Failed("no".into())),
         ];
         for e in &all {
             match e {
@@ -612,6 +616,7 @@ mod reply_tests {
                 | Event::KeyboardDriver { .. }
                 | Event::Error(_)
                 | Event::Activate
+                | Event::Update(_)
                 | Event::Shutdown { .. } => {}
             }
         }

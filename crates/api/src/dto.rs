@@ -232,6 +232,17 @@ pub struct WindowOpened {
     pub pid: u32,
 }
 
+/// Where an update the service installs has got to.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum UpdateStage {
+    /// The installer is coming down; `total` is 0 when the server did not say how large it is.
+    Downloading { done: u64, total: u64 },
+    Verifying,
+    /// The installer runs; the service, the tray and the window end and come back new.
+    Installing,
+    Failed(String),
+}
+
 /// The settings taken over from the app before the service.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Migrated {
