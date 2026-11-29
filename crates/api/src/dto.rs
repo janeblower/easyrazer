@@ -218,6 +218,15 @@ pub struct TrayInfo {
     pub driver_mode: bool,
 }
 
+/// A keyboard whose wheel the tray helper watches: the service's number for it and the
+/// interfaces Raw Input names it by.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitInfo {
+    pub id: u64,
+    pub pid: u16,
+    pub container: Option<String>,
+}
+
 /// The window the service opened, or found open, in the asking client's session.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct WindowOpened {

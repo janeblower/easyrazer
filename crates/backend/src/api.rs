@@ -179,13 +179,25 @@ impl Backend {
             while let Ok(b) = blocked.recv() {
                 // A switch waits for the device lock; by then only the latest state matters.
                 let b = blocked.try_iter().last().unwrap_or(b);
-                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    for (_, d) in me.boards.all() {
-                        lock(&d).set_input_blocked(b);
-                    }
-                }));
+                me.set_input_blocked(b);
             }
         });
+    }
+
+    /// Whether keys typed with `SendInput` would be lost, which the service learns from its tray
+    /// helper and its own look at the desktop. Keyboards then use the firmware's own keys.
+    pub fn set_input_blocked(&self, blocked: bool) {
+        device::set_blocked(blocked);
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            for (_, d) in self.boards.all() {
+                lock(&d).set_input_blocked(blocked);
+            }
+        }));
+    }
+
+    /// Some keyboard is set to driver mode.
+    pub fn driver_mode(&self) -> bool {
+        self.settings().devices.values().any(|d| d.driver_mode)
     }
 
     fn watch(&self, ready: Option<Receiver<()>>) {

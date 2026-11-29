@@ -139,7 +139,7 @@ impl Way<'_> {
 }
 
 /// Keeps `pressed` to the key and button presses of `out` not released since.
-fn track(pressed: &mut Vec<Output>, out: &[Output]) {
+pub(crate) fn track(pressed: &mut Vec<Output>, out: &[Output]) {
     for &o in out {
         let (press, down) = match o {
             Output::Key { key, down } => (Output::Key { key, down: true }, down),

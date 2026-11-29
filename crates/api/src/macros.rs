@@ -19,6 +19,7 @@ macro_rules! api {
             fn call() {}
             fn connect() {}
             fn dispatch() {}
+            fn gone() {}
             fn helper() {}
             fn level() {}
             fn log() {}
@@ -87,6 +88,14 @@ macro_rules! api {
 
             /// Connection-level events worth a line in the service log.
             fn log(&self, _line: &str) {}
+
+            /// A message from the tray helper, which is never answered. Whether `peer` is the
+            /// helper the service started is the handler's to decide: the server only knows
+            /// the connection's level.
+            fn helper(&self, _peer: &$crate::Peer, _msg: $crate::Helper) {}
+
+            /// The connection of `peer` ended.
+            fn gone(&self, _peer: &$crate::Peer) {}
         }
 
         /// Runs `req` on `handler` and serializes the reply. Checks no level.

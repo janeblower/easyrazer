@@ -195,13 +195,24 @@ impl Event {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Helper {
+    /// Whether keys typed with `SendInput` into the focused window would be lost.
     Focus { blocked: bool },
+    /// Notches the keyboard `unit` turned its wheel, up when positive.
     Wheel { unit: u64, notches: i8 },
+    /// The user's keyboard repeat setting, as `SystemParametersInfo` gives it: delay 0..=3 and
+    /// speed 0..=31. Only the timing of the typed repeat depends on it.
+    Repeat { delay: u8, speed: u8 },
 }
 
+/// What the service tells the tray helper of its own session. Only the helper the service
+/// started in the console session hears it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TrayCmd {
+    /// Type these through `SendInput`: the engine has no virtual keyboard to type with.
+    Keys(Vec<razer_core::rapid::Output>),
     Lock,
+    /// The keyboards whose wheel the helper watches; empty when the wheel does nothing.
+    WheelUnits(Vec<dto::UnitInfo>),
     Quit,
 }
 

@@ -108,7 +108,7 @@ impl Device {
             last_spec: None,
             restore_error: None,
             engine: None,
-            blocked: !send_input_allowed(),
+            blocked: BLOCKED.load(Ordering::Relaxed),
             gamepad_requested: false,
             gamepad: Arc::new(Mutex::new(crate::gamepad::Runtime::new())),
             ram: None,
@@ -1297,6 +1297,15 @@ static SEND_INPUT: AtomicBool = AtomicBool::new(true);
 /// Set before the first keyboard is met.
 pub fn set_send_input(allowed: bool) {
     SEND_INPUT.store(allowed, Ordering::Relaxed);
+    BLOCKED.store(!allowed, Ordering::Relaxed);
+}
+
+/// Whether keyboards met from now on start without `SendInput` working; a service types through
+/// its tray helper and sets this as the helper's state changes.
+static BLOCKED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_blocked(blocked: bool) {
+    BLOCKED.store(blocked, Ordering::Relaxed);
 }
 
 pub fn send_input_allowed() -> bool {

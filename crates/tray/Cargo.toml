@@ -1,0 +1,20 @@
+[package]
+name = "easyrazer-tray"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "easyrazer-tray"
+path = "src/main.rs"
+
+[dependencies]
+easyrazer-api = { path = "../api" }
+# No graphics: the helper stays small while it sits in the tray all session.
+easyrazer-backend = { path = "../backend", default-features = false }
+razer-core = { path = "../core" }
+tray-icon = "0.26"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+winresource = "0.1.34"

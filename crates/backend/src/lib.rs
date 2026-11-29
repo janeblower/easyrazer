@@ -12,7 +12,8 @@ pub mod dev;
 pub mod device;
 mod dynamic_lighting;
 pub mod engine;
-mod focus;
+pub mod fallback;
+pub mod focus;
 pub mod gamepad;
 pub mod legacy;
 mod hidout;
@@ -25,7 +26,7 @@ pub mod sys;
 mod transfer;
 pub mod updates;
 mod wake;
-mod wheel;
+pub mod wheel;
 
 pub use api::{Backend, Event};
 pub use easyrazer_api::i18n;

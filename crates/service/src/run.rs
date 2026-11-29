@@ -4,8 +4,9 @@ use crate::data;
 use crate::desktop::Desktop;
 use crate::hub::Pump;
 use crate::launch::Launcher;
+use crate::tray::Trays;
 use easyrazer_api::{PIPE_NAME, SERVICE_NAME, Server};
-use easyrazer_backend::serve::Service;
+use easyrazer_backend::serve::{Service, Shell};
 use easyrazer_backend::{Backend, device, settings};
 use std::ffi::OsString;
 use std::io;
@@ -15,7 +16,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 use windows_service::service::{
     PowerEventParam, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState,
-    ServiceStatus, ServiceType, SessionChangeParam,
+    ServiceStatus, ServiceType, SessionChangeParam, SessionChangeReason,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::{define_windows_service, service_dispatcher};
@@ -112,6 +113,73 @@ fn park(backend: &Backend, parked: Option<bool>) {
     }
 }
 
+/// What the clients may ask of the service beyond the engine: a window, the tray, and the
+/// tray helper's reports.
+fn shell(launcher: &Arc<Launcher>, trays: Option<Arc<Trays>>) -> Shell {
+    let opens = launcher.clone();
+    let (opened, ensure, quit, helper, gone) = (
+        trays.clone(),
+        trays.clone(),
+        trays.clone(),
+        trays.clone(),
+        trays,
+    );
+    Shell {
+        open_window: Box::new(move |peer| {
+            let window = opens.open_window(peer).inspect_err(|e| {
+                info!(
+                    "no window for pid {} in session {}: {e}",
+                    peer.pid, peer.session
+                );
+            })?;
+            // The shortcut brings the tray back too, if the user ended it.
+            if let Some(trays) = &opened {
+                let _ = trays.ensure(peer);
+            }
+            Ok(window)
+        }),
+        ensure_tray: Box::new(move |peer| match &ensure {
+            Some(trays) => trays.ensure(peer).inspect_err(|e| {
+                info!(
+                    "no tray for pid {} in session {}: {e}",
+                    peer.pid, peer.session
+                );
+            }),
+            None => Err("no tray helper in a console run".into()),
+        }),
+        tray_quit: Box::new(move |peer| match &quit {
+            Some(trays) => trays.quit(peer),
+            None => Err("no tray helper in a console run".into()),
+        }),
+        helper: Box::new(move |peer, msg| {
+            if let Some(trays) = &helper {
+                trays.helper(peer, msg);
+            }
+        }),
+        gone: Box::new(move |peer| {
+            if let Some(trays) = &gone {
+                trays.gone(peer);
+            }
+        }),
+    }
+}
+
+/// A session notice, as it concerns the tray helpers: a user who logs on gets one, one who
+/// leaves loses it, and the console or the desktop may have changed under the running ones.
+fn trays_changed(trays: &Arc<Trays>, session: u32, change: &SessionChangeParam, ended: bool) {
+    if ended {
+        trays.forget(session);
+    }
+    if matches!(
+        change.reason,
+        SessionChangeReason::SessionLogon | SessionChangeReason::ConsoleConnect
+    ) {
+        let trays = trays.clone();
+        std::thread::spawn(move || trays.start_for(session));
+    }
+    trays.refresh();
+}
+
 /// How long the engine waits for the drivers to come back before it starts without them.
 const RESTORE_WAIT: Duration = Duration::from_secs(30);
 
@@ -192,26 +260,26 @@ fn serve(
     if !console {
         park(&backend, live.parked());
     }
-    let launcher = Arc::new(Launcher::new(&std::env::current_exe()?));
+    let exe = std::env::current_exe()?;
+    let launcher = Arc::new(Launcher::new(&exe));
+    // A console run is in a user's session and types and watches the wheel itself.
+    let trays = (!console).then(|| Trays::new(&exe, backend.clone(), live.clone()));
     let sees = live.clone();
-    let opens = launcher.clone();
     let service = Service::new(
         backend.clone(),
         Box::new(move |peer| sees.sees_input(peer)),
         |line| info!("{line}"),
     )
-    .with_windows(Box::new(move |peer, hidden| {
-        opens.open_window(peer, hidden).inspect_err(|e| {
-            info!(
-                "no window for pid {} in session {}: {e}",
-                peer.pid, peer.session
-            );
-        })
-    }));
+    .with_shell(shell(&launcher, trays.clone()));
     let server = Arc::new(claimed.serve(VERSION, Arc::new(service)).inspect_err(|e| {
         error!("cannot serve {PIPE_NAME}: {e}");
     })?);
     launcher.attach(Arc::downgrade(&server));
+    if let Some(trays) = &trays {
+        trays.attach(Arc::downgrade(&server));
+        let all = trays.clone();
+        std::thread::spawn(move || all.start_all());
+    }
     let pump = Pump::start(events, Arc::downgrade(&server), live.clone()).inspect_err(|e| {
         error!("cannot start the event hub: {e}");
     })?;
@@ -228,12 +296,18 @@ fn serve(
                     launcher.forget(session);
                 }
                 park(&backend, outcome.parked);
+                if let Some(trays) = &trays {
+                    trays_changed(trays, session, &change, outcome.ended);
+                }
             }
             Control::Power(event) => info!("power: {event:?}"),
         }
     }
     info!("stopping");
     stopping();
+    if let Some(trays) = &trays {
+        trays.quit_all();
+    }
     drop(pump);
     drop(server);
     backend.shutdown();

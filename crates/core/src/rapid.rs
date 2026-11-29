@@ -129,7 +129,7 @@ pub enum Media {
     VolumeDown,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Output {
     Key { key: u8, down: bool },
     Mouse { button: Mouse, down: bool },

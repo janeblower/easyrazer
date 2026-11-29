@@ -6,8 +6,8 @@ use crate::pipe::testing::{
 };
 use crate::pipe::{self, Event, PIPE_SDDL, Pipe};
 use crate::{
-    ACCESS_DENIED, Api, BUSY, Client, ClientMsg, Handler, INTERNAL, Level, Notice, Notices,
-    Options, PROTO, Peer, Role, Server, ServerMsg, Trust, UNAVAILABLE,
+    ACCESS_DENIED, Api, BUSY, Client, ClientMsg, Handler, Helper, INTERNAL, Level, Notice, Notices,
+    Options, PROTO, Peer, Role, Server, ServerMsg, TrayCmd, Trust, UNAVAILABLE,
 };
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -35,6 +35,9 @@ struct Test {
     open: Mutex<bool>,
     opened: Condvar,
     count: AtomicU32,
+    /// What the helper messages and the ends of connections gave this handler.
+    helped: Mutex<Vec<(Peer, Helper)>>,
+    gone: Mutex<Vec<Peer>>,
 }
 
 impl Test {
@@ -78,6 +81,14 @@ impl Handler for Test {
 
     fn echo_high(&self, _: &Peer, text: String) -> Result<String, String> {
         Ok(text)
+    }
+
+    fn helper(&self, peer: &Peer, msg: Helper) {
+        self.helped.lock().unwrap().push((peer.clone(), msg));
+    }
+
+    fn gone(&self, peer: &Peer) {
+        self.gone.lock().unwrap().push(peer.clone());
     }
 }
 
@@ -508,4 +519,98 @@ fn dropping_the_client_stops_its_threads() {
     let started = Instant::now();
     drop(client);
     assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+fn until<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(found) = look() {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "no {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn helper_messages_reach_the_handler_with_the_senders_level() {
+    let name = name();
+    let handler = Test::new(Mode::Plain);
+    let _server = Server::start(&name, "test", handler.clone()).unwrap();
+    if elevated() {
+        return;
+    }
+    let (medium, _) = as_level(0x2000, || Client::connect(options(&name))).unwrap();
+    medium.helper(Helper::Focus { blocked: true });
+    medium.helper(Helper::Wheel {
+        unit: 3,
+        notches: -2,
+    });
+    let seen = until("helper messages", || {
+        let seen = handler.helped.lock().unwrap().clone();
+        (seen.len() == 2).then_some(seen)
+    });
+    assert_eq!(seen[0].0.level, Level::Medium);
+    assert_eq!(seen[0].1, Helper::Focus { blocked: true });
+    assert_eq!(
+        seen[1].1,
+        Helper::Wheel {
+            unit: 3,
+            notches: -2
+        }
+    );
+}
+
+/// The helper's messages can say what the wheel did and what the focus is; there is no way to
+/// say which key to press.
+#[test]
+fn a_helper_cannot_ask_for_a_key() {
+    let name = name();
+    let handler = Test::new(Mode::Plain);
+    let _server = Server::start(&name, "test", handler.clone()).unwrap();
+    let keys = [
+        r#"{"Helper":{"Keys":[{"Key":{"key":30,"down":true}}]}}"#,
+        r#"{"Helper":{"Key":{"key":30,"down":true}}}"#,
+        r#"{"Helper":{"Media":"volume_up"}}"#,
+    ];
+    for json in keys {
+        let mut raw = raw(&name);
+        assert!(matches!(hello(&mut raw, PROTO), ServerMsg::Welcome { .. }));
+        let mut bytes = (json.len() as u32).to_le_bytes().to_vec();
+        bytes.extend_from_slice(json.as_bytes());
+        raw.write_all(&bytes).unwrap();
+        // The frame is garbage to the server: it ends the connection and tells the handler nothing.
+        let cut = closed(&mut raw);
+        assert!(handler.helped.lock().unwrap().is_empty(), "{json}");
+        assert!(cut, "{json}");
+    }
+}
+
+#[test]
+fn commands_reach_the_chosen_connection_and_the_end_of_a_connection_is_told() {
+    let name = name();
+    let handler = Test::new(Mode::Plain);
+    let server = Server::start(&name, "test", handler.clone()).unwrap();
+    if elevated() {
+        return;
+    }
+    let (_window, window_notices) = Client::connect(options(&name)).unwrap();
+    let tray = Options {
+        role: Role::Tray,
+        ..options(&name)
+    };
+    let (medium, medium_notices) = as_level(0x2000, || Client::connect(tray)).unwrap();
+    let told = server.tell(|peer| (peer.role == Role::Tray).then_some(TrayCmd::Lock));
+    assert_eq!(told, 1);
+    assert_eq!(next(&medium_notices), Notice::Tray(TrayCmd::Lock));
+    assert_eq!(
+        window_notices.recv_timeout(Duration::from_millis(200)),
+        None
+    );
+    drop(medium);
+    let gone = until("the end of the connection", || {
+        let gone = handler.gone.lock().unwrap().clone();
+        (!gone.is_empty()).then_some(gone)
+    });
+    assert_eq!(gone[0].level, Level::Medium);
 }

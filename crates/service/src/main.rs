@@ -10,6 +10,7 @@ mod run;
 mod scm;
 mod sessions;
 mod sys;
+mod tray;
 
 use std::process::ExitCode;
 

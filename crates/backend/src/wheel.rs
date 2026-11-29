@@ -3,11 +3,15 @@
 //!
 //! The hook cannot tell devices apart, but Raw Input can, and Windows queues the
 //! `WM_INPUT` of a wheel notch before it calls the hook for it (checked on hardware).
+//!
+//! A hook only sees the desktop of the session it runs in, so the service, which runs in session 0,
+//! hosts none: it tells the tray helper of the console session which keyboards to watch
+//! ([`observe`]), and the helper reports the turns back ([`on_turn`], [`volume`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -46,6 +50,12 @@ impl Registry {
         self.owners.clear();
     }
 
+    fn replace(&mut self, units: Vec<(u64, Unit)>) {
+        self.units = units;
+        self.owners.clear();
+        self.seen.clear();
+    }
+
     fn owner(&self, pid: u16, container: Option<&str>) -> Option<u64> {
         self.units.iter().find(|(_, u)| u.owns(pid, container)).map(|(i, _)| *i)
     }
@@ -66,7 +76,17 @@ static THREAD: Mutex<Option<(u32, JoinHandle<()>)>> = Mutex::new(None);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 /// The hook only queues volume keys here: waiting for the keyboard's lock in it would run it
 /// past the time Windows allows a hook, and Windows then removes it.
-static VOLUME: Mutex<Option<Sender<Media>>> = Mutex::new(None);
+static VOLUME: Mutex<Option<Sender<(u64, i16)>>> = Mutex::new(None);
+/// Whether this process runs the hook; the service does not.
+static HOSTED: AtomicBool = AtomicBool::new(true);
+
+/// What happens to a wheel turn, given the unit's number and the signed notches. Without one the
+/// turn becomes volume keys typed by this process.
+type OnTurn = Arc<dyn Fn(u64, i16) + Send + Sync>;
+type Observer = Arc<dyn Fn(Vec<(u64, Unit)>) + Send + Sync>;
+
+static ON_TURN: Mutex<Option<OnTurn>> = Mutex::new(None);
+static OBSERVER: Mutex<Option<Observer>> = Mutex::new(None);
 
 fn registry() -> MutexGuard<'static, Registry> {
     REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
@@ -77,6 +97,59 @@ pub fn set_enabled(on: bool) {
     let mut thread = THREAD.lock().unwrap_or_else(|e| e.into_inner());
     ENABLED.store(on, Ordering::SeqCst);
     sync(&mut thread);
+    drop(thread);
+    notify();
+}
+
+/// Makes this process leave the hook to another one: the units are only kept, and reported to
+/// `observer` whenever they or the setting change.
+pub fn observe(observer: impl Fn(Vec<(u64, Unit)>) + Send + Sync + 'static) {
+    HOSTED.store(false, Ordering::SeqCst);
+    *OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(observer));
+}
+
+/// Where the turns of the hook go instead of the volume keys.
+pub fn on_turn(handler: impl Fn(u64, i16) + Send + Sync + 'static) {
+    *ON_TURN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(handler));
+}
+
+/// The keyboards to watch, as another process that keeps the engine knows them, with its
+/// numbers; the hook runs while there are any.
+pub fn watch(units: Vec<(u64, Unit)>) {
+    let mut thread = THREAD.lock().unwrap_or_else(|e| e.into_inner());
+    registry().replace(units);
+    sync(&mut thread);
+}
+
+/// The units whose wheel is handled now, none while the setting is off.
+fn active() -> Vec<(u64, Unit)> {
+    if ENABLED.load(Ordering::SeqCst) { registry().units.clone() } else { Vec::new() }
+}
+
+fn notify() {
+    let observer = OBSERVER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(observer) = observer {
+        observer(active());
+    }
+}
+
+/// The most notches one report may carry.
+pub const MAX_NOTCHES: i16 = 16;
+
+/// Types the volume keys for a wheel turn a helper reported for `unit`, if that unit is watched.
+pub fn volume(unit: u64, notches: i16) -> bool {
+    if !ENABLED.load(Ordering::SeqCst) || !registry().units.iter().any(|(i, _)| *i == unit) {
+        return false;
+    }
+    send_volume(notches);
+    true
+}
+
+fn send_volume(notches: i16) {
+    let media = if notches > 0 { Media::VolumeUp } else { Media::VolumeDown };
+    for _ in 0..notches.unsigned_abs().min(MAX_NOTCHES as u16) {
+        engine::send_media(media);
+    }
 }
 
 /// Starts or stops the hook thread so that it runs exactly while it is enabled and a unit needs it.
@@ -88,7 +161,7 @@ fn sync(thread: &mut Option<(u32, JoinHandle<()>)>) {
         let _ = join.join();
         eprintln!("the wheel hook thread exited: could not install the hook or Raw Input");
     }
-    let want = ENABLED.load(Ordering::SeqCst) && !registry().units.is_empty();
+    let want = HOSTED.load(Ordering::SeqCst) && ENABLED.load(Ordering::SeqCst) && !registry().units.is_empty();
     if want && thread.is_none() {
         let (tx, rx) = std::sync::mpsc::channel();
         let join = std::thread::spawn(move || {
@@ -97,7 +170,7 @@ fn sync(thread: &mut Option<(u32, JoinHandle<()>)>) {
             let _ = tx.send(sys::start_message_queue());
             let _boost = sys::ThreadBoost::apply();
             let (volume, queue) = std::sync::mpsc::channel();
-            let sender = std::thread::spawn(move || queue.iter().for_each(engine::send_media));
+            let sender = std::thread::spawn(move || queue.iter().for_each(|(unit, notches)| turned(unit, notches)));
             *VOLUME.lock().unwrap_or_else(|e| e.into_inner()) = Some(volume);
             sys::run_wheel(WheelEvents { notch: record, turn });
             *VOLUME.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -123,6 +196,8 @@ impl Wheel {
         let mut thread = THREAD.lock().unwrap_or_else(|e| e.into_inner());
         let id = registry().add(unit.clone());
         sync(&mut thread);
+        drop(thread);
+        notify();
         Self { id }
     }
 }
@@ -132,6 +207,8 @@ impl Drop for Wheel {
         let mut thread = THREAD.lock().unwrap_or_else(|e| e.into_inner());
         registry().remove(self.id);
         sync(&mut thread);
+        drop(thread);
+        notify();
     }
 }
 
@@ -162,23 +239,33 @@ fn identify(device: isize) -> Option<(u16, Option<String>)> {
     Some((pid, hid::container_id(&path)))
 }
 
-/// Swallows a wheel turn from a registered keyboard and sends volume keys instead.
+/// Swallows a wheel turn from a registered keyboard and passes it on.
 fn turn(delta: i16) -> bool {
-    if !from_keyboard() {
-        return false;
-    }
-    let media = if delta > 0 { Media::VolumeUp } else { Media::VolumeDown };
+    let Some(unit) = from_keyboard() else { return false };
     if let Some(volume) = VOLUME.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        for _ in 0..(delta.unsigned_abs() / WHEEL_DELTA as u16).max(1) {
-            let _ = volume.send(media);
-        }
+        let _ = volume.send((unit, notches(delta)));
     }
     true
 }
 
-/// Whether the notch the hook is handling came from a registered keyboard.
-fn from_keyboard() -> bool {
-    sys::drain_raw_input() && registry().take().is_some()
+/// A turn of `delta` as signed notches: one at least, however fine the wheel, and no more than
+/// a report may carry.
+fn notches(delta: i16) -> i16 {
+    let count = i16::try_from(delta.unsigned_abs() / WHEEL_DELTA as u16).unwrap_or(MAX_NOTCHES).clamp(1, MAX_NOTCHES);
+    if delta > 0 { count } else { -count }
+}
+
+fn turned(unit: u64, notches: i16) {
+    let handler = ON_TURN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match handler {
+        Some(handler) => handler(unit, notches),
+        None => send_volume(notches),
+    }
+}
+
+/// The unit the notch the hook is handling came from, if it is a registered keyboard.
+fn from_keyboard() -> Option<u64> {
+    if sys::drain_raw_input() { registry().take() } else { None }
 }
 
 #[cfg(test)]
@@ -238,6 +325,27 @@ mod tests {
         assert!(THREAD.lock().unwrap().is_some());
         drop(wheel);
         assert!(THREAD.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_turn_is_one_notch_at_least_and_never_more_than_a_report_carries() {
+        assert_eq!(notches(120), 1);
+        assert_eq!(notches(-240), -2);
+        assert_eq!(notches(30), 1, "a fine wheel still turns the volume");
+        assert_eq!(notches(-30), -1);
+        assert_eq!(notches(i16::MAX), MAX_NOTCHES);
+        assert_eq!(notches(i16::MIN), -MAX_NOTCHES);
+    }
+
+    #[test]
+    fn watched_units_run_the_hook_and_only_they_get_the_volume() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        watch(vec![(7, unit("A"))]);
+        assert!(THREAD.lock().unwrap().is_some(), "a unit to watch needs the hook");
+        assert!(!volume(8, 1), "a unit nobody watches types nothing");
+        watch(vec![]);
+        assert!(THREAD.lock().unwrap().is_none(), "no unit, no hook");
+        assert!(!volume(7, 1), "the unit left");
     }
 
     #[test]

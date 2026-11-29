@@ -8,7 +8,7 @@ use easyrazer_api::dto::{
 };
 use easyrazer_api::gamepad::{Config, DriverStatus, Input};
 use easyrazer_api::settings::{CloseAction, DevPanel, DevTraffic, DevWindow};
-use easyrazer_api::{Handler, NOT_LIVE, Peer};
+use easyrazer_api::{Handler, Helper, NOT_LIVE, Peer};
 use razer_core::binding::Action;
 use razer_core::lighting::Look;
 use razer_core::logged::Entry;
@@ -17,13 +17,25 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 type SeesInput = Box<dyn Fn(&Peer) -> bool + Send + Sync>;
-type OpenWindow = Box<dyn Fn(&Peer, bool) -> Result<WindowOpened, String> + Send + Sync>;
+/// What only the service can do for its Medium clients: processes in their sessions, and the
+/// tray helper's messages.
+pub struct Shell {
+    pub open_window: Box<OpenWindow>,
+    pub ensure_tray: Box<EnsureTray>,
+    pub tray_quit: Box<EnsureTray>,
+    pub helper: Box<OnHelper>,
+    pub gone: Box<dyn Fn(&Peer) + Send + Sync>,
+}
+
+type OpenWindow = dyn Fn(&Peer) -> Result<WindowOpened, String> + Send + Sync;
+type OnHelper = dyn Fn(&Peer, Helper) + Send + Sync;
+type EnsureTray = dyn Fn(&Peer) -> Result<(), String> + Send + Sync;
 
 pub struct Service {
     backend: Arc<Backend>,
     sees_input: SeesInput,
     log: fn(&str),
-    windows: Option<OpenWindow>,
+    shell: Option<Shell>,
 }
 
 type R<T> = Result<T, String>;
@@ -66,13 +78,13 @@ impl Service {
     /// `sees_input` tells whether a client may see what is typed now; `log` takes the
     /// server's lines about its connections.
     pub fn new(backend: Arc<Backend>, sees_input: SeesInput, log: fn(&str)) -> Self {
-        Self { backend, sees_input, log, windows: None }
+        Self { backend, sees_input, log, shell: None }
     }
 
-    /// Lets clients ask for a window; only the service, which can start one in their session,
-    /// gives this.
-    pub fn with_windows(self, open: OpenWindow) -> Self {
-        Self { windows: Some(open), ..self }
+    /// Lets clients ask for a window and the tray; only the service, which can start them in
+    /// their session, gives this.
+    pub fn with_shell(self, shell: Shell) -> Self {
+        Self { shell: Some(shell), ..self }
     }
 
     /// Key input goes only where it is seen.
@@ -98,10 +110,24 @@ impl Handler for Service {
         self.backend.set_tray_autostart(user(peer)?, on)
     }
 
-    fn open_window(&self, peer: &Peer, hidden: bool) -> R<WindowOpened> {
-        match &self.windows {
-            Some(open) => open(peer, hidden),
+    fn open_window(&self, peer: &Peer) -> R<WindowOpened> {
+        match &self.shell {
+            Some(shell) => (shell.open_window)(peer),
             None => Err("no service to open a window".into()),
+        }
+    }
+
+    fn ensure_tray(&self, peer: &Peer) -> R<()> {
+        match &self.shell {
+            Some(shell) => (shell.ensure_tray)(peer),
+            None => Err("no service to start the tray".into()),
+        }
+    }
+
+    fn tray_quit(&self, peer: &Peer) -> R<()> {
+        match &self.shell {
+            Some(shell) => (shell.tray_quit)(peer),
+            None => Err("no service to start the tray".into()),
         }
     }
 
@@ -408,6 +434,18 @@ impl Handler for Service {
 
     fn log(&self, line: &str) {
         (self.log)(line);
+    }
+
+    fn helper(&self, peer: &Peer, msg: Helper) {
+        if let Some(shell) = &self.shell {
+            (shell.helper)(peer, msg);
+        }
+    }
+
+    fn gone(&self, peer: &Peer) {
+        if let Some(shell) = &self.shell {
+            (shell.gone)(peer);
+        }
     }
 }
 

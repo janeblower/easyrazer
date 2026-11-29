@@ -168,20 +168,44 @@ impl Server {
             }
             // Counted before it is queued: the writer may take it off at once.
             connection.backlog.fetch_add(1, Ordering::AcqRel);
-            let sent = connection.queue.try_send(ServerMsg::Event(event));
-            if sent.is_err() {
+            if !connection.send(ServerMsg::Event(event), now) {
                 connection.backlog.fetch_sub(1, Ordering::AcqRel);
             }
-            match sent {
-                Ok(()) => connection.full_since = None,
-                Err(TrySendError::Full(_)) => {
-                    let since = *connection.full_since.get_or_insert(now);
-                    if now.duration_since(since) > STALL {
-                        connection.pipe.disconnect();
-                    }
-                }
-                Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+
+    /// Queues for every connection the command `make` gives it, if any, and returns how many
+    /// were queued. A command is not dropped for a slow client the way a stream event is.
+    pub fn tell(&self, make: impl Fn(&Peer) -> Option<crate::TrayCmd>) -> usize {
+        let now = Instant::now();
+        let mut told = 0;
+        for connection in lock(&self.shared.connections).values_mut() {
+            if let Some(cmd) = make(&connection.peer)
+                && connection.send(ServerMsg::Tray(cmd), now)
+            {
+                told += 1;
             }
+        }
+        told
+    }
+}
+
+impl Connection {
+    /// Queues `msg`; a client whose queue stays full for 5 s is cut off.
+    fn send(&mut self, msg: ServerMsg, now: Instant) -> bool {
+        match self.queue.try_send(msg) {
+            Ok(()) => {
+                self.full_since = None;
+                true
+            }
+            Err(TrySendError::Full(_)) => {
+                let since = *self.full_since.get_or_insert(now);
+                if now.duration_since(since) > STALL {
+                    self.pipe.disconnect();
+                }
+                false
+            }
+            Err(TrySendError::Disconnected(_)) => false,
         }
     }
 }
@@ -474,7 +498,7 @@ fn serve(shared: &Arc<Shared>, pipe: Arc<Pipe>, accepted: u64) -> io::Result<()>
         };
         connections.insert(id, connection);
     }
-    let _registered = Registered(shared.clone(), id);
+    let _registered = Registered(shared.clone(), id, peer.clone());
     {
         let pipe = pipe.clone();
         thread::Builder::new()
@@ -535,8 +559,7 @@ fn serve(shared: &Arc<Shared>, pipe: Arc<Pipe>, accepted: u64) -> io::Result<()>
                     };
                 }
             }
-            // Until the tray helper exists nobody is trusted to send these.
-            ClientMsg::Helper(_) => shared.client_log("helper message dropped"),
+            ClientMsg::Helper(msg) => shared.handler.helper(&peer, msg),
             ClientMsg::Hello { .. } => return Err(protocol("repeated Hello")),
         }
     }
@@ -606,11 +629,12 @@ impl Drop for Disconnect {
     }
 }
 
-struct Registered(Arc<Shared>, u64);
+struct Registered(Arc<Shared>, u64, Peer);
 
 impl Drop for Registered {
     fn drop(&mut self) {
         lock(&self.0.connections).remove(&self.1);
+        self.0.handler.gone(&self.2);
     }
 }
 

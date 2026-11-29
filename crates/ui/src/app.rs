@@ -58,7 +58,10 @@ pub struct App {
     pub jobs: Jobs,
     done: Receiver<Done>,
     events: Receiver<Notice>,
-    pub tray: Tray,
+    /// Only where no service runs: with one, the tray is its helper's and closing ends the window.
+    pub tray: Option<Tray>,
+    /// The user's tray helper starts with Windows; known only with a service.
+    pub tray_autostart: bool,
     /// Read by the event pump: key depth is dropped while nobody sees it.
     visible: Arc<AtomicBool>,
     /// The streams asked from the service: key depth while the window is seen, and the HID log
@@ -113,7 +116,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(service: Arc<Service>, events: Events, tray: Tray, ctx: &egui::Context, shown: bool) -> Self {
+    pub fn new(service: Arc<Service>, events: Events, tray: Option<Tray>, ctx: &egui::Context, shown: bool) -> Self {
         crate::icons::install(ctx);
         let visible = Arc::new(AtomicBool::new(shown));
         let events = pump(events, ctx.clone(), visible.clone());
@@ -128,6 +131,7 @@ impl App {
             done,
             events,
             tray,
+            tray_autostart: false,
             visible,
             tab: Tab::Keys,
             section: Section::Actuation,
@@ -196,7 +200,7 @@ impl App {
             Ok(settings) => settings,
             Err(e) => return self.show_error(e),
         };
-        if !settings.autostart_offered && !self.dialogs.iter().any(|d| matches!(d, Dialog::Autostart)) {
+        if self.tray.is_some() && !settings.autostart_offered && !self.dialogs.iter().any(|d| matches!(d, Dialog::Autostart)) {
             self.dialogs.push(Dialog::Autostart);
         }
         // The tray and backend messages follow the stored language.
@@ -204,7 +208,12 @@ impl App {
             let _ = b.set_language(i18n::system_language(&easyrazer_backend::sys::user_locale()).to_string());
         }
         self.lang = service_lang(&b);
-        self.tray.retitle(&self.lang);
+        self.retitle();
+        if self.jobs.service().remote()
+            && let Ok(info) = b.tray_info()
+        {
+            self.tray_autostart = info.tray_autostart;
+        }
         self.subscribed = None;
         crate::settings::reload(self);
         self.load_devices();
@@ -344,13 +353,15 @@ impl App {
             }
             Event::HidLog { id, entry } => crate::dev::on_log(self, id, entry),
             Event::SettingsChanged => {
-                self.tray.sync_autostart();
+                if let Some(tray) = &self.tray {
+                    tray.sync_autostart();
+                }
                 crate::settings::reload(self);
                 crate::dev::on_settings(self);
             }
             Event::LanguageChanged => {
                 self.lang = service_lang(self.jobs.service());
-                self.tray.retitle(&self.lang);
+                self.retitle();
             }
             Event::Error(message) => self.show_error(message),
             // The service woke this window for a second start of the launcher.
@@ -381,12 +392,31 @@ impl App {
         }
     }
 
-    /// Starts the app with Windows or stops it; the registry is the user's, so the window writes it.
+    fn retitle(&self) {
+        if let Some(tray) = &self.tray {
+            tray.retitle(&self.lang);
+        }
+    }
+
+    /// Starts the app with Windows or stops it. Where the window has the tray, the registry is the
+    /// user's, so the window writes it; with the service, the service brings up the user's tray.
     pub fn set_autostart(&mut self, on: bool) -> Result<(), String> {
+        if self.tray.is_none() {
+            let r = self.jobs.service().set_tray_autostart(on);
+            self.tray_autostart = self.jobs.service().tray_info().map_or(!on, |info| info.tray_autostart);
+            return r;
+        }
         let r = autostart::set(on).map_err(|e| self.tf("backend.autostart", &[("error", &e)]));
         // The tray shows the registry's answer, whatever came of the write.
-        self.tray.sync_autostart();
+        if let Some(tray) = &self.tray {
+            tray.sync_autostart();
+        }
         r
+    }
+
+    /// Whether the switch for starting with Windows is on.
+    pub fn autostart_on(&self) -> bool {
+        if self.tray.is_some() { autostart::enabled() } else { self.tray_autostart }
     }
 
     pub fn quit(&mut self, ctx: &egui::Context) {
@@ -398,7 +428,8 @@ impl App {
         match a {
             tray::Action::Show => self.show(ctx),
             tray::Action::Autostart => {
-                if let Err(e) = self.set_autostart(self.tray.autostart_checked()) {
+                let on = self.tray.as_ref().is_some_and(Tray::autostart_checked);
+                if let Err(e) = self.set_autostart(on) {
                     self.show_error(e);
                 }
             }
@@ -426,6 +457,11 @@ impl App {
             return;
         }
         let action = self.settings_view.as_ref().map(|s| s.close_action).unwrap_or_default();
+        // The service's tray helper stays in the tray; the window only ever ends.
+        if self.tray.is_none() {
+            self.quitting = true;
+            return;
+        }
         match action {
             CloseAction::Exit => self.quitting = true,
             CloseAction::Ask => {
@@ -446,7 +482,8 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        while let Ok(a) = self.tray.actions.try_recv() {
+        let picked: Vec<_> = self.tray.as_ref().map(|t| t.actions.try_iter().collect()).unwrap_or_default();
+        for a in picked {
             self.on_tray(ctx, a);
         }
         while let Ok(n) = self.events.try_recv() {

@@ -85,9 +85,11 @@ fn window(hidden: bool) -> eframe::Result {
             std::process::exit(1);
         }
     };
+    let remote = service.remote();
     let service = Arc::new(service);
     let lang = service.app_settings().ok().and_then(|s| s.language).unwrap_or_else(|| "en".into());
-    let shown = !hidden;
+    // Without a tray of its own, a hidden window could not be brought back.
+    let shown = !hidden || remote;
     let icon = eframe::icon_data::from_png_bytes(ICON).expect("bundled icon");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -112,7 +114,8 @@ fn window(hidden: bool) -> eframe::Result {
         Box::new(move |cc| {
             created.store(true, Ordering::Relaxed);
             theme::install(&cc.egui_ctx);
-            let tray = tray::Tray::new(&icon, &tray_lang, &cc.egui_ctx).map_err(|e| e.to_string())?;
+            // The service has its own tray helper; the window has the tray only without one.
+            let tray = if remote { None } else { Some(tray::Tray::new(&icon, &tray_lang, &cc.egui_ctx).map_err(|e| e.to_string())?) };
             if let Some(instance) = instance {
                 instance.on_activate(cc.egui_ctx.clone());
             }
