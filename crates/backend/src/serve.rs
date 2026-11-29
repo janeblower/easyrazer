@@ -4,7 +4,7 @@
 use crate::{Backend, api};
 use easyrazer_api::dto::{
     Actuation, AppSettings, DevKey, DeviceInfo, DevicesView, Edits, HypershiftEdits, ImportView,
-    KeyPath, LightingState, MacroState, Migrated, ProfilesView, Status, TrayInfo, WindowOpened, WriteResult,
+    KeyPath, LegacySummary, LightingState, MacroState, Migrated, ProfilesView, Status, TrayInfo, WindowOpened, WriteResult,
 };
 use easyrazer_api::gamepad::{Config, DriverStatus, Input};
 use easyrazer_api::settings::{CloseAction, DevPanel, DevTraffic, DevWindow};
@@ -251,11 +251,18 @@ impl Handler for Service {
         Ok(self.backend.legacy_pending(user(peer)?))
     }
 
-    fn migrate_legacy(&self, _: &Peer, text: String) -> R<Migrated> {
+    fn migrate_legacy(&self, _: &Peer, text: String, macros: bool) -> R<Migrated> {
         if text.len() > MAX_LEGACY {
             return Err("the settings file is too large".into());
         }
-        self.backend.migrate_legacy(&text)
+        self.backend.migrate_legacy(&text, macros)
+    }
+
+    fn legacy_summary(&self, _: &Peer, text: String) -> R<LegacySummary> {
+        if text.len() > MAX_LEGACY {
+            return Err("the settings file is too large".into());
+        }
+        self.backend.legacy_summary(&text)
     }
 
     fn skip_legacy(&self, peer: &Peer) -> R<()> {
@@ -471,18 +478,18 @@ mod tests {
         let s = service(true);
         let old = r#"{"devices": {"1532:0266:TEST": {"pid": 614, "profiles": [{"id": 5, "name": "old"}]}}, "language": "ru"}"#;
         assert!(!s.legacy_pending(&peer()).unwrap(), "a window running the engine already has them");
-        assert!(s.migrate_legacy(&peer(), old.into()).is_err());
+        assert!(s.migrate_legacy(&peer(), old.into(), true).is_err());
         s.backend.pretend_service_dir(true);
         assert!(s.legacy_pending(&peer()).unwrap());
-        assert!(s.migrate_legacy(&peer(), "[1]".into()).is_err());
-        assert!(s.migrate_legacy(&peer(), "x".repeat(MAX_LEGACY + 1)).unwrap_err().contains("too large"));
-        let migrated = s.migrate_legacy(&peer(), old.into()).unwrap();
+        assert!(s.migrate_legacy(&peer(), "[1]".into(), true).is_err());
+        assert!(s.migrate_legacy(&peer(), "x".repeat(MAX_LEGACY + 1), true).unwrap_err().contains("too large"));
+        let migrated = s.migrate_legacy(&peer(), old.into(), true).unwrap();
         assert_eq!((migrated.keyboards, migrated.profiles), (1, 1));
         assert!(!s.legacy_pending(&peer()).unwrap());
         assert!(!s.legacy_pending(&as_user("S-1-5-21-2")).unwrap(), "nobody is offered them again");
         assert_eq!(s.backend.settings().devices[ID].profiles[0].name, "old");
         assert_eq!(s.backend.lang(), "ru");
-        assert!(s.migrate_legacy(&peer(), old.into()).is_err(), "never twice");
+        assert!(s.migrate_legacy(&peer(), old.into(), true).is_err(), "never twice");
     }
 
     #[test]
@@ -497,7 +504,7 @@ mod tests {
               "dev_recent": ["{long}"], "last_device": "{long}", "users": {{"S-1-5-21-1": {{"tray_autostart": false}}}}, "language": "zz"}}"#,
             steps = vec![r#"{"type":"delay","ms":1}"#; MAX_STEPS + 1].join(",")
         );
-        s.migrate_legacy(&peer(), old).unwrap();
+        s.migrate_legacy(&peer(), old, true).unwrap();
         let set = s.backend.settings().clone();
         assert_eq!((set.unverified_writes, set.dev_mode, set.dev_log_size, set.watch_synapse), (false, false, crate::settings::DEV_LOG_SIZE, true));
         assert!(set.dev_recent.is_empty() && set.last_device.is_none() && set.users.is_empty() && set.language.is_none());

@@ -2,7 +2,7 @@
 
 use crate::dto::{
     Actuation, AppSettings, DevKey, DeviceInfo, DevicesView, Edits, HypershiftEdits, ImportView,
-    KeyPath, LightingState, MacroState, Migrated, ProfilesView, Status, TrayInfo, WindowOpened,
+    KeyPath, LegacySummary, LightingState, MacroState, Migrated, ProfilesView, Status, TrayInfo, WindowOpened,
     WriteResult,
 };
 use crate::gamepad::{Config, DriverStatus, Input};
@@ -85,7 +85,10 @@ api! {
     high fn legacy_pending() -> bool;
     /// Takes over the settings in `text`, read by the window from the user's own
     /// `%APPDATA%\EasyRazer\settings.json`; refused once anyone answered.
-    high fn migrate_legacy(text: String) -> Migrated;
+    /// Macros, and the keys that play them, come over only with `macros`.
+    high fn migrate_legacy(text: String, #[serde(default)] macros: bool) -> Migrated;
+    /// What `migrate_legacy` would bring over from `text`, macros included.
+    high fn legacy_summary(text: String) -> LegacySummary;
     /// The settings of the app before the service are not wanted, or there are none.
     high fn skip_legacy() -> ();
 
@@ -295,6 +298,10 @@ mod tests {
             },
             legacy_pending {},
             migrate_legacy {
+                text: "{\"devices\":{}}".into(),
+                macros: true,
+            },
+            legacy_summary {
                 text: "{\"devices\":{}}".into(),
             },
             skip_legacy {},

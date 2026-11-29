@@ -6,6 +6,9 @@ use std::collections::BTreeMap;
 
 use crate::serve::{MAX_ID, MAX_MACROS, MAX_NAME, MAX_STEPS};
 use crate::settings::{DeviceData, Macro, Settings};
+use easyrazer_api::dto::LegacySummary;
+use razer_core::binding::{self, Action};
+use razer_core::profiles::RawKey;
 use crate::{device, i18n, transfer};
 
 /// More than anyone has; each keyboard costs a full read of its slots.
@@ -33,7 +36,7 @@ fn macro_ok(m: &Macro) -> bool {
 
 /// One keyboard rebuilt from scratch: every profile goes through a profile file's import,
 /// which clamps press points to the model and drops keys and controls it lacks.
-fn admit_device(old: &DeviceData) -> DeviceData {
+fn admit_device(old: &DeviceData, macros: bool) -> DeviceData {
     let name = old
         .name
         .as_deref()
@@ -83,23 +86,63 @@ fn admit_device(old: &DeviceData) -> DeviceData {
             d.macros.insert(id, Macro { name: m.name.clone(), events: m.events.clone(), written: false });
         }
     }
+    if !macros {
+        drop_macros(&mut d);
+    }
     d
 }
 
-pub fn admit(old: &Settings) -> Admitted {
+/// The key plays a macro.
+fn plays_macro(raw: &RawKey) -> bool {
+    matches!(binding::decode(raw.fn_id, &raw.fn_data), Some(Action::Macro { .. }))
+}
+
+/// Macros stay behind: the library goes, and keys that played one get their own key back.
+fn drop_macros(d: &mut DeviceData) {
+    d.macros.clear();
+    for p in &mut d.profiles {
+        for (&key, raw) in p.data.normal.iter_mut().chain(p.data.hypershift.iter_mut()) {
+            if plays_macro(raw)
+                && let Some((fn_id, fn_data)) = binding::encode(binding::factory(key))
+            {
+                raw.fn_id = fn_id;
+                raw.fn_data = fn_data;
+            }
+        }
+    }
+}
+
+/// What `admitted` holds, counted for the user.
+pub fn summary(admitted: &Admitted) -> LegacySummary {
+    let all = || admitted.devices.values().chain(admitted.legacy.values());
+    let bindings = all()
+        .flat_map(|d| &d.profiles)
+        .flat_map(|p| p.data.normal.iter().chain(&p.data.hypershift))
+        .filter(|(key, raw)| binding::decode(raw.fn_id, &raw.fn_data) != Some(binding::factory(**key)))
+        .count();
+    LegacySummary {
+        keyboards: all().count(),
+        profiles: all().map(|d| d.profiles.len()).sum(),
+        macros: all().map(|d| d.macros.len()).sum(),
+        bindings,
+    }
+}
+
+/// What may come over; macros, which type on their own, only with `macros`.
+pub fn admit(old: &Settings, macros: bool) -> Admitted {
     let devices = old
         .devices
         .iter()
         .filter(|(id, d)| fits(id, MAX_ID) && razer_core::devices::by_pid(d.pid).is_some())
         .take(MAX_KEYBOARDS)
-        .map(|(id, d)| (id.clone(), admit_device(d)))
+        .map(|(id, d)| (id.clone(), admit_device(d, macros)))
         .collect();
     let legacy = old
         .legacy
         .iter()
         .filter(|(pid, d)| d.pid == **pid && razer_core::devices::by_pid(**pid).is_some())
         .take(MAX_KEYBOARDS)
-        .map(|(&pid, d)| (pid, admit_device(d)))
+        .map(|(&pid, d)| (pid, admit_device(d, macros)))
         .collect();
     let language = old.language.clone().filter(|l| i18n::known(l));
     Admitted { devices, legacy, language }
@@ -128,12 +171,12 @@ mod tests {
     fn only_keyboards_and_a_known_language_come_over() {
         let mut old = Settings { unverified_writes: true, dev_mode: true, dev_log_size: usize::MAX, language: Some("xx".into()), ..Settings::default() };
         old.devices.insert("PM1".into(), DeviceData { pid: 0x0266, profiles: vec![profile(1, "a", Some(2))], loaded: Some(1), driver_mode: true, ..Default::default() });
-        let a = admit(&old);
+        let a = admit(&old, true);
         assert_eq!(a.language, None);
         let d = &a.devices["PM1"];
         assert_eq!((d.profiles.len(), d.profiles[0].name.as_str(), d.profiles[0].slot, d.driver_mode), (1, "a", Some(2), true));
         assert_eq!(d.loaded, Some(d.profiles[0].id));
-        assert_eq!(admit(&Settings { language: Some("ru".into()), ..Settings::default() }).language.as_deref(), Some("ru"));
+        assert_eq!(admit(&Settings { language: Some("ru".into()), ..Settings::default() }, true).language.as_deref(), Some("ru"));
     }
 
     #[test]
@@ -150,7 +193,7 @@ mod tests {
         old.devices.insert("PM1".into(), d);
         old.devices.insert("UNKNOWN".into(), DeviceData { pid: 0xFFFF, profiles: vec![profile(1, "u", None)], ..Default::default() });
         old.legacy.insert(0x0266, DeviceData { pid: 0x02A6, ..Default::default() });
-        let a = admit(&old);
+        let a = admit(&old, true);
         assert_eq!(a.devices.keys().collect::<Vec<_>>(), ["PM1"], "an oversized id or an unknown model stays out");
         assert!(a.legacy.is_empty(), "a model filed under another's PID stays out");
         let d = &a.devices["PM1"];
@@ -166,7 +209,7 @@ mod tests {
         d.macros.insert(7, Macro { name: "bound".into(), events: vec![Event::Key { key: 31, down: true }], written: true });
         d.macros.insert(8, Macro { name: "loose".into(), events: vec![Event::Delay { ms: 5 }], written: true });
         let old = Settings { devices: [("PM1".into(), d)].into(), ..Settings::default() };
-        let a = admit(&old);
+        let a = admit(&old, true);
         let got = &a.devices["PM1"];
         let names: Vec<_> = got.macros.values().map(|m| (m.name.as_str(), m.written)).collect();
         assert_eq!(names, [("bound", false), ("loose", false)], "nothing counts as in flash until written");
@@ -176,13 +219,29 @@ mod tests {
     }
 
     #[test]
+    fn without_macros_the_library_and_its_keys_stay_behind() {
+        let mut d = DeviceData { pid: 0x0266, profiles: vec![playing(1, 7)], ..Default::default() };
+        d.macros.insert(7, Macro { name: "bound".into(), events: vec![Event::Key { key: 31, down: true }], written: true });
+        let old = Settings { devices: [("PM1".into(), d)].into(), ..Settings::default() };
+        let summary = summary(&admit(&old, true));
+        assert_eq!((summary.keyboards, summary.profiles, summary.macros, summary.bindings), (1, 1, 1, 1));
+        let a = admit(&old, false);
+        let got = &a.devices["PM1"];
+        assert!(got.macros.is_empty());
+        let key = &got.profiles[0].data.normal[&31];
+        assert_eq!(binding::decode(key.fn_id, &key.fn_data), Some(binding::factory(31)));
+        assert_eq!(key.thr_low, 255, "the press point stays");
+        assert_eq!(super::summary(&a).bindings, 0);
+    }
+
+    #[test]
     fn keyboards_and_profiles_are_bounded() {
         let mut old = Settings::default();
         for n in 0..MAX_KEYBOARDS + 5 {
             old.devices.insert(format!("K{n:03}"), DeviceData { pid: 0x0266, ..Default::default() });
         }
         old.devices.get_mut("K000").unwrap().profiles = (1..=MAX_PROFILES as u32 + 5).map(|i| profile(i, &format!("p{i}"), None)).collect();
-        let a = admit(&old);
+        let a = admit(&old, true);
         assert_eq!(a.devices.len(), MAX_KEYBOARDS);
         assert_eq!(a.devices["K000"].profiles.len(), MAX_PROFILES);
     }

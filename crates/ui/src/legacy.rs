@@ -26,9 +26,23 @@ pub fn check(app: &mut App) {
     if !app.jobs.service().remote() || ASKED.load(Ordering::Relaxed) || !file().is_some_and(|f| f.is_file()) {
         return;
     }
-    app.jobs.run(|b| b.legacy_pending(), |app, r| {
-        if r == Ok(true) && !ASKED.swap(true, Ordering::Relaxed) {
-            app.dialogs.push(Dialog::Legacy);
+    let Some(path) = file() else { return };
+    let ask = move |b: &crate::service::Service| {
+        if !b.legacy_pending()? {
+            return Ok(None);
+        }
+        let text = read(&path)?;
+        let summary = b.legacy_summary(text.clone())?;
+        Ok::<_, String>(Some((text, summary)))
+    };
+    app.jobs.run(ask, |app, r| match r {
+        Ok(Some((text, summary))) if !ASKED.swap(true, Ordering::Relaxed) => {
+            app.dialogs.push(Dialog::Legacy { text, summary, macros: false });
+        }
+        Ok(_) => {}
+        Err(e) => {
+            ASKED.store(true, Ordering::Relaxed);
+            app.show_error(e);
         }
     });
 }
@@ -49,7 +63,7 @@ fn read(path: &Path) -> Result<String, String> {
         return Err(too_large());
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let request = serde_json::to_vec(&Request::migrate_legacy { text: text.clone() }).map_err(|e| e.to_string())?;
+    let request = serde_json::to_vec(&Request::migrate_legacy { text: text.clone(), macros: true }).map_err(|e| e.to_string())?;
     if request.len() > MAX_REQUEST {
         return Err(too_large());
     }
@@ -64,13 +78,14 @@ fn migrated_name(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.with_file_name("settings.json.migrated"))
 }
 
-/// Sends the old file to the service and, once it took it, renames the file so it is not
-/// offered again; the window then starts over with the settings now in the service.
-pub fn migrate(app: &mut App) {
+/// Sends the old settings, as the user saw them summed up, to the service and, once it took
+/// them, renames the file so it is not offered again; the window then starts over with the
+/// settings now in the service.
+pub fn migrate(app: &mut App, text: String, macros: bool) {
     let Some(path) = file() else { return };
     app.jobs.run(
         move |b| {
-            let migrated = b.migrate_legacy(read(&path)?)?;
+            let migrated = b.migrate_legacy(text, macros)?;
             let renamed = std::fs::rename(&path, migrated_name(&path)).map_err(|e| format!("{}: {e}", path.display()));
             Ok::<_, String>((migrated, renamed))
         },

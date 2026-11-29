@@ -232,6 +232,16 @@ pub struct Migrated {
     pub profiles: usize,
 }
 
+/// What the old settings would bring over, for the user to see before saying yes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LegacySummary {
+    pub keyboards: usize,
+    pub profiles: usize,
+    pub macros: usize,
+    /// Keys doing something other than their own key, in every profile.
+    pub bindings: usize,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ImportView {
     pub view: ProfilesView,

@@ -322,7 +322,10 @@
       "text": "EasyRazer now keeps its settings in its service, shared by every user of this PC. Your profiles, macros and settings from before are in {path}. Bring them over? This is asked once, and the answer applies to everyone.",
       "yes": "Bring over",
       "no": "Start fresh",
-      "done": "Brought over keyboards: {keyboards}, profiles: {profiles}."
+      "done": "Brought over keyboards: {keyboards}, profiles: {profiles}.",
+      "summary": "The file holds keyboards: {keyboards}, profiles: {profiles}, macros: {macros}, remapped keys: {bindings}.",
+      "warning": "Any program you ran could have changed this file. Bring it over only if these numbers look like your own setup.",
+      "macros": "Bring over macros too (they type on their own; off unless you are sure)"
     },
     "autostart": {
       "title": "Start EasyRazer with Windows?",
