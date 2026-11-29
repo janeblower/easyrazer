@@ -3,9 +3,12 @@
 #[macro_use]
 mod log;
 mod data;
+mod desktop;
 mod hub;
+mod launch;
 mod run;
 mod scm;
+mod sessions;
 mod sys;
 
 use std::process::ExitCode;

@@ -1,7 +1,9 @@
 //! The service's life: under the SCM or in a console, serving the pipe until told to stop.
 
 use crate::data;
-use crate::hub::{Live, Pump};
+use crate::desktop::Desktop;
+use crate::hub::Pump;
+use crate::launch::Launcher;
 use easyrazer_api::{PIPE_NAME, SERVICE_NAME, Server};
 use easyrazer_backend::serve::Service;
 use easyrazer_backend::{Backend, device, settings};
@@ -96,6 +98,20 @@ fn start_backend(
     Backend::new().map_err(io::Error::other)
 }
 
+/// Keeps the keyboards in hardware mode while nobody is logged on at the console.
+fn park(backend: &Backend, parked: Option<bool>) {
+    if let Some(parked) = parked
+        && backend.set_parked(parked)
+    {
+        let what = if parked {
+            "no user: keyboards in hardware mode"
+        } else {
+            "a user"
+        };
+        info!("console has {what}");
+    }
+}
+
 /// How long the engine waits for the drivers to come back before it starts without them.
 const RESTORE_WAIT: Duration = Duration::from_secs(30);
 
@@ -171,16 +187,31 @@ fn serve(
     let (backend, events) = start_backend(data, console).inspect_err(|e| {
         error!("cannot start the engine: {e}");
     })?;
-    let live = Arc::new(Live::new());
+    let live = Arc::new(Desktop::new());
+    // `--console` hears no session notices and runs in a user's session anyway.
+    if !console {
+        park(&backend, live.parked());
+    }
+    let launcher = Arc::new(Launcher::new(&std::env::current_exe()?));
     let sees = live.clone();
-    let service = Arc::new(Service::new(
+    let opens = launcher.clone();
+    let service = Service::new(
         backend.clone(),
         Box::new(move |peer| sees.sees_input(peer)),
         |line| info!("{line}"),
-    ));
-    let server = Arc::new(claimed.serve(VERSION, service).inspect_err(|e| {
+    )
+    .with_windows(Box::new(move |peer, hidden| {
+        opens.open_window(peer, hidden).inspect_err(|e| {
+            info!(
+                "no window for pid {} in session {}: {e}",
+                peer.pid, peer.session
+            );
+        })
+    }));
+    let server = Arc::new(claimed.serve(VERSION, Arc::new(service)).inspect_err(|e| {
         error!("cannot serve {PIPE_NAME}: {e}");
     })?);
+    launcher.attach(Arc::downgrade(&server));
     let pump = Pump::start(events, Arc::downgrade(&server), live.clone()).inspect_err(|e| {
         error!("cannot start the event hub: {e}");
     })?;
@@ -192,7 +223,11 @@ fn serve(
             Control::Session(change) => {
                 let session = change.notification.session_id;
                 info!("session {session}: {:?}", change.reason);
-                live.session_changed(&change);
+                let outcome = live.session_changed(&change);
+                if outcome.ended {
+                    launcher.forget(session);
+                }
+                park(&backend, outcome.parked);
             }
             Control::Power(event) => info!("power: {event:?}"),
         }
