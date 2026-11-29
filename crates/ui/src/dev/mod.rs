@@ -3,6 +3,7 @@
 mod console;
 mod traffic;
 
+use easyrazer_api::Api;
 use std::collections::{BTreeMap, BTreeSet};
 
 use easyrazer_backend::api;
@@ -67,11 +68,11 @@ pub fn name_of<'a>(registry: &'a Registry, cmd: &str) -> Option<&'a str> {
 }
 
 pub fn mode(app: &App) -> bool {
-    app.settings_view.as_ref().map_or_else(|| app.jobs.backend().settings().dev_mode, |s| s.dev_mode)
+    app.settings_view.as_ref().is_some_and(|s| s.dev_mode)
 }
 
 fn panel_settings(app: &App) -> Option<DevPanel> {
-    app.settings_view.as_ref().map_or_else(|| app.jobs.backend().settings().dev_panel.clone(), |s| s.dev_panel.clone())
+    app.settings_view.as_ref().and_then(|s| s.dev_panel.clone())
 }
 
 pub fn panel_open(app: &App) -> bool {
@@ -81,7 +82,7 @@ pub fn panel_open(app: &App) -> bool {
 fn set_panel(app: &mut App, change: impl FnOnce(&mut DevPanel)) {
     let Some(mut p) = panel_settings(app) else { return };
     change(&mut p);
-    if let Err(e) = app.jobs.backend().set_dev_panel(p) {
+    if let Err(e) = app.jobs.service().set_dev_panel(p) {
         app.show_error(e);
     }
     crate::settings::reload(app);
@@ -107,10 +108,11 @@ pub fn on_log(app: &mut App, id: String, entry: Entry) {
 pub fn on_settings(app: &mut App) {
     if mode(app) && app.dev.registry.is_empty() {
         app.dev.registry = api::dev_commands();
-        let s = app.jobs.backend().app_settings();
-        app.dev.console.restore(s.dev_recent);
-        if let Some(v) = &s.dev_traffic {
-            app.dev.traffic.restore(v);
+        if let Some(s) = app.settings_view.clone() {
+            app.dev.console.restore(s.dev_recent);
+            if let Some(v) = &s.dev_traffic {
+                app.dev.traffic.restore(v);
+            }
         }
         reload_log(app);
     }
@@ -124,7 +126,7 @@ pub fn reload_log(app: &mut App) {
     app.dev.macro_bytes = None;
     let Some(id) = app.keyboard.clone() else { return };
     let worker_id = id.clone();
-    app.jobs.run(move |b| b.dev_log(&worker_id), move |app, r| {
+    app.jobs.run(move |b| b.dev_log(worker_id.clone()), move |app, r| {
         let Ok(fetched) = r else { return };
         if !app.ours(Some(&id)) {
             return;
@@ -179,7 +181,7 @@ fn window(app: &mut App, ctx: &egui::Context) {
             let g = DevWindow { x: f64::from(r.left()), y: f64::from(r.top()), w: f64::from(r.width()), h: f64::from(r.height()) };
             let moved = app.settings_view.as_ref().and_then(|s| s.dev_window) != Some(g);
             if moved && ui.input(|i| i.pointer.any_released() || close) {
-                let _ = app.jobs.backend().set_dev_window(g);
+                let _ = app.jobs.service().set_dev_window(g);
                 crate::settings::reload(app);
             }
         }
@@ -275,7 +277,7 @@ fn menu(app: &mut App, ui: &mut Ui) {
 fn copy_diagnostics(app: &mut App, ctx: egui::Context) {
     let Some(id) = app.keyboard.clone() else { return };
     let uncensored = app.dev.uncensored;
-    app.jobs.run(move |b| b.dev_diagnostics(&id, uncensored), move |app, r| match r {
+    app.jobs.run(move |b| b.dev_diagnostics(id.clone(), uncensored), move |app, r| match r {
         Ok(text) => {
             ctx.copy_text(text);
             app.dev.note = app.t("dev.copied");
@@ -326,7 +328,7 @@ fn device(app: &mut App, ui: &mut Ui) {
 
 fn load_info(app: &mut App) {
     let Some(id) = app.keyboard.clone() else { return };
-    app.jobs.run(move |b| b.dev_device(&id), |app, r| app.dev.info = Some(r.ok().flatten()));
+    app.jobs.run(move |b| b.dev_device(id.clone()), |app, r| app.dev.info = Some(r.ok().flatten()));
 }
 
 /// A monospace block of raw data, as the window shows it in developer mode.
@@ -350,7 +352,7 @@ pub fn keys(app: &mut App, ui: &mut Ui) {
         if let Some(id) = app.keyboard.clone() {
             let asked = selected.clone();
             let wanted = selected.clone();
-            app.jobs.run(move |b| b.dev_keys(&id, asked), move |app, r| {
+            app.jobs.run(move |b| b.dev_keys(id.clone(), asked), move |app, r| {
                 let current = app.dev.keys.as_ref().is_some_and(|(k, _)| *k == wanted);
                 if let (Ok(map), true) = (r, current) {
                     app.dev.keys = Some((wanted, map));
@@ -383,7 +385,7 @@ pub fn macro_bytes(app: &mut App, ui: &mut Ui) {
     if app.dev.macro_bytes.as_ref().is_none_or(|(m, _)| *m != id) {
         app.dev.macro_bytes = Some((id, None));
         if let Some(kb) = app.keyboard.clone() {
-            app.jobs.run(move |b| b.dev_macro(&kb, id), move |app, r| app.dev.macro_bytes = Some((id, r.ok().flatten())));
+            app.jobs.run(move |b| b.dev_macro(kb.clone(), id), move |app, r| app.dev.macro_bytes = Some((id, r.ok().flatten())));
         }
     }
     let bytes = app.dev.macro_bytes.as_ref().and_then(|(_, b)| b.clone()).unwrap_or_default();

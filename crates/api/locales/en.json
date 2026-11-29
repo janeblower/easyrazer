@@ -16,6 +16,11 @@
     "source": "Source code is available on {github}.",
     "close": "Close"
   },
+  "service": {
+    "lost": "Lost the EasyRazer service; reconnecting…",
+    "incompatible": "The EasyRazer service is another version ({version}); reinstall EasyRazer",
+    "medium": "The window runs without administrator rights, so the service will not take changes from it"
+  },
   "startup": {
     "failed": "EasyRazer could not open its window: {error}",
     "glPack": "On Windows on ARM, OpenGL comes with the \"OpenCL, OpenGL and Vulkan Compatibility Pack\" from the Microsoft Store. Open its page?"

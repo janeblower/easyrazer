@@ -1,9 +1,10 @@
-//! Backend calls off the window's thread: the device lock can be held for seconds by a read.
+//! Service calls off the window's thread: the device lock can be held for seconds by a read.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use easyrazer_backend::Backend;
+use crate::service::Service;
 
 use crate::app::App;
 
@@ -12,27 +13,43 @@ pub type Done = Box<dyn FnOnce(&mut App) + Send>;
 
 #[derive(Clone)]
 pub struct Jobs {
-    backend: Arc<Backend>,
+    service: Arc<Service>,
+    /// Bumped when the connection to the service drops or comes back.
+    generation: Arc<AtomicU64>,
     tx: Sender<Done>,
     ctx: egui::Context,
 }
 
 impl Jobs {
-    pub fn new(backend: Arc<Backend>, ctx: egui::Context) -> (Self, Receiver<Done>) {
+    pub fn new(service: Arc<Service>, ctx: egui::Context) -> (Self, Receiver<Done>) {
         let (tx, rx) = channel();
-        (Self { backend, tx, ctx }, rx)
+        (Self { service, generation: Arc::default(), tx, ctx }, rx)
     }
 
-    pub fn backend(&self) -> &Backend {
-        &self.backend
+    pub fn service(&self) -> &Service {
+        &self.service
+    }
+
+    pub fn shared(&self) -> Arc<Service> {
+        self.service.clone()
+    }
+
+    pub fn next_generation(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Runs `work` on its own thread and hands its result to `then` on the window's thread.
-    pub fn run<T: Send + 'static>(&self, work: impl FnOnce(&Backend) -> T + Send + 'static, then: impl FnOnce(&mut App, T) + Send + 'static) {
-        let (backend, tx, ctx) = (self.backend.clone(), self.tx.clone(), self.ctx.clone());
+    pub fn run<T: Send + 'static>(&self, work: impl FnOnce(&Service) -> T + Send + 'static, then: impl FnOnce(&mut App, T) + Send + 'static) {
+        let (service, tx, ctx) = (self.service.clone(), self.tx.clone(), self.ctx.clone());
+        let (generation, started) = (self.generation.clone(), self.generation.load(Ordering::Relaxed));
         std::thread::spawn(move || {
-            let r = work(&backend);
-            let _ = tx.send(Box::new(move |app: &mut App| then(app, r)));
+            let r = work(&service);
+            let _ = tx.send(Box::new(move |app: &mut App| {
+                // Flags and data still follow the result; only its errors are kept quiet.
+                app.stale_job = generation.load(Ordering::Relaxed) != started;
+                then(app, r);
+                app.stale_job = false;
+            }));
             ctx.request_repaint();
         });
     }

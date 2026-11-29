@@ -3,6 +3,7 @@
 #[macro_use]
 mod log;
 mod data;
+mod hub;
 mod run;
 mod scm;
 mod sys;
@@ -21,6 +22,11 @@ fn main() -> ExitCode {
         Some("start") => scm::start(),
         Some("stop") => scm::stop(),
         Some("ping") => ping(),
+        // The elevated helper a console run without administrator rights starts for drivers.
+        Some(action) if action.starts_with("--gamepad-") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            easyrazer_backend::gamepad::driver_helper(action, &args).map_err(std::io::Error::other)
+        }
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -35,7 +41,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// Checks the installed service answers, and at which level it sees this process.
+/// Checks the installed service answers, at which level it sees this process, and that it
+/// reads and writes its settings.
 fn ping() -> std::io::Result<()> {
     use easyrazer_api::{Api, Client, Options, PIPE_NAME, Role, Trust};
     let options = Options {
@@ -48,5 +55,18 @@ fn ping() -> std::io::Result<()> {
     println!("level: {:?}", client.level());
     println!("ping: {:?}", client.ping());
     println!("echo_high: {:?}", client.echo_high("hello".into()));
+    println!("devices: {:?}", client.devices());
+    let settings = client.app_settings();
+    println!("app_settings: {settings:?}");
+    // Writes the settings file without changing it; refused below High.
+    match &settings {
+        Ok(s) => println!(
+            "set_check_updates({0}): {1:?}",
+            s.check_updates,
+            client.set_check_updates(s.check_updates)
+        ),
+        // The value is unknown, so a write might change it; show the refusal instead.
+        Err(_) => println!("set_language: {:?}", client.set_language(String::new())),
+    }
     Ok(())
 }

@@ -2,7 +2,7 @@
 
 use easyrazer_backend::settings::Rapid;
 use egui::{Color32, RichText, Shape, Stroke, Ui, vec2};
-use razer_core::analog::Analog;
+use easyrazer_backend::device::AnalogInfo;
 
 use super::model::{KeyEdits, RapidMode, common};
 use super::slider::{self, Slider};
@@ -24,7 +24,7 @@ struct Scale {
 }
 
 impl Scale {
-    fn of(a: Option<&Analog>) -> Self {
+    fn of(a: Option<&AnalogInfo>) -> Self {
         match a {
             Some(a) => Self { range: a.range, hw_range: a.hw_range, zero_mm: a.zero_mm, full_mm: a.full_mm },
             None => Self { range: V2.0, hw_range: V2.1, zero_mm: V2.2, full_mm: V2.3 },
@@ -84,7 +84,7 @@ pub fn card(app: &mut App, ui: &mut Ui) {
     let split = k.split();
     let hs_split = k.hs_split();
     let crt = fw_hw.then(|| k.crt());
-    let analog = app.status.as_ref().and_then(|s| s.analog);
+    let analog = app.status.as_ref().and_then(|s| s.analog.as_ref());
     let scale = Scale::of(analog);
     let rt_here = driver || analog.is_some_and(|a| a.firmware_rapid);
     let rt_on = rt_here && rapid.mode.is_some_and(|m| m != RapidMode::Off);

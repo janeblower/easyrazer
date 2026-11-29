@@ -9,6 +9,7 @@ name = "easyrazer"
 path = "src/main.rs"
 
 [dependencies]
+easyrazer-api = { path = "../api" }
 easyrazer-backend = { path = "../backend", default-features = false }
 razer-core = { path = "../core" }
 egui = "0.37"

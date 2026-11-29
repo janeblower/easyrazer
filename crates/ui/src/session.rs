@@ -1,7 +1,8 @@
 //! Which keyboard the window shows and keeping its picture in step with the backend: reads,
 //! writes and profile changes, as `app/src/App.vue` did them.
 
-use easyrazer_backend::Backend;
+use easyrazer_api::Api;
+use crate::service::Service;
 use easyrazer_backend::api::{Actuation, Edits, ImportView, WriteResult};
 use easyrazer_backend::boards::DeviceEntry;
 use easyrazer_backend::device::{MacroState, ProfilesView, Status};
@@ -39,9 +40,12 @@ struct Loaded {
 
 impl App {
     pub fn load_devices(&mut self) {
-        self.jobs.run(Backend::devices, |app, view| {
-            app.devices = Some(view);
-            app.settle();
+        self.jobs.run(|b| b.devices(), |app, r| match r {
+            Ok(view) => {
+                app.devices = Some(view);
+                app.settle();
+            }
+            Err(e) => app.show_error(e),
         });
     }
 
@@ -68,7 +72,10 @@ impl App {
 
     pub fn refresh(&mut self) {
         let id = self.keyboard.clone();
-        self.jobs.run(move |b| b.status(id), App::on_status);
+        self.jobs.run(move |b| b.status(id), |app, r| match r {
+            Ok(s) => app.on_status(s),
+            Err(e) => app.show_error(e),
+        });
     }
 
     pub fn on_status(&mut self, s: Status) {
@@ -124,9 +131,9 @@ impl App {
         let worker_id = id.clone();
         self.jobs.run(
             move |b| -> Result<Loaded, String> {
-                let read = b.read_all(&worker_id)?;
-                let gamepad = read.profile.map(|_| b.gamepad_config(&worker_id));
-                Ok(Loaded { gamepad, macros: b.macros(&worker_id), profiles: b.profiles(&worker_id), read })
+                let read = b.read_all(worker_id.clone())?;
+                let gamepad = read.profile.map(|_| b.gamepad_config(worker_id.clone()));
+                Ok(Loaded { gamepad, macros: b.macros(worker_id.clone()), profiles: b.profiles(worker_id.clone())?, read })
             },
             move |app, r| {
                 // The keyboard changed while reading: nothing here is for the new one.
@@ -167,7 +174,7 @@ impl App {
     pub fn load_macros(&mut self) {
         let Some(id) = self.keyboard.clone() else { return };
         let worker_id = id.clone();
-        self.jobs.run(move |b| b.macros(&worker_id), move |app, r| match r {
+        self.jobs.run(move |b| b.macros(worker_id.clone()), move |app, r| match r {
             Ok(m) if app.ours(Some(&id)) => app.macro_state = Some(m),
             Err(e) => app.show_error(e),
             _ => {}
@@ -211,7 +218,7 @@ impl App {
         self.switch_to(move |app| {
             app.keyboard = Some(id.clone());
             app.forget_keyboard();
-            if let Err(e) = app.jobs.backend().set_last_device(id) {
+            if let Err(e) = app.jobs.service().set_last_device(id) {
                 app.show_error(e);
             }
             app.refresh();
@@ -219,14 +226,14 @@ impl App {
     }
 
     pub fn rename_keyboard(&mut self, id: String, name: String) {
-        self.jobs.run(move |b| b.rename_device(&id, &name), |app, r| match r {
+        self.jobs.run(move |b| b.rename_device(id.clone(), name.clone()), |app, r| match r {
             Ok(v) => app.devices = Some(v),
             Err(e) => app.show_error(e),
         });
     }
 
     pub fn forget_keyboard_confirmed(&mut self, id: String) {
-        self.jobs.run(move |b| b.forget_device(&id), |app, r| match r {
+        self.jobs.run(move |b| b.forget_device(id.clone()), |app, r| match r {
             Ok(v) => {
                 app.devices = Some(v);
                 app.settle();
@@ -241,7 +248,7 @@ impl App {
             return;
         }
         self.busy = true;
-        self.jobs.run(move |b| b.set_driver_mode(&id, on), |app, r| {
+        self.jobs.run(move |b| b.set_driver_mode(id.clone(), on), |app, r| {
             if let Err(e) = r {
                 app.show_error(e);
             }
@@ -251,11 +258,11 @@ impl App {
     }
 
     /// Runs a profile command and takes the list it returns.
-    pub fn profile_op(&mut self, op: impl FnOnce(&Backend, &str) -> Result<ProfilesView, String> + Send + 'static) {
+    pub fn profile_op(&mut self, op: impl FnOnce(&Service, String) -> Result<ProfilesView, String> + Send + 'static) {
         let Some(id) = self.keyboard.clone() else { return };
         self.busy = true;
         let worker_id = id.clone();
-        self.jobs.run(move |b| op(b, &worker_id), move |app, r| {
+        self.jobs.run(move |b| op(b, worker_id), move |app, r| {
             match r {
                 Ok(v) if app.ours(Some(&id)) => app.profiles = Some(v),
                 Err(e) => app.show_error(e),
@@ -272,7 +279,8 @@ impl App {
         let Some(path) = rfd::FileDialog::new().set_file_name(format!("{name}.easyrazer.json")).add_filter("EasyRazer", &["json"]).save_file() else {
             return;
         };
-        self.jobs.run(move |b| b.export_profile(&id, profile, &path), move |app, r| match r {
+        let write = move |b: &Service| b.export_profile(id.clone(), profile).and_then(|text| std::fs::write(&path, text).map_err(|e| e.to_string()));
+        self.jobs.run(write, move |app, r| match r {
             Ok(()) => app.message = app.tf("profiles.exported", &[("name", &name)]),
             Err(e) => app.show_error(e),
         });
@@ -282,7 +290,8 @@ impl App {
         let Some(id) = self.keyboard.clone() else { return };
         let Some(path) = rfd::FileDialog::new().add_filter("EasyRazer", &["json"]).pick_file() else { return };
         let worker_id = id.clone();
-        self.jobs.run(move |b| b.import_profile(&worker_id, &path), move |app, r: Result<ImportView, String>| match r {
+        let read = move |b: &Service| read_profile(&path).and_then(|text| b.import_profile(worker_id.clone(), text));
+        self.jobs.run(read, move |app, r: Result<ImportView, String>| match r {
             Ok(v) if app.ours(Some(&id)) => {
                 app.profiles = Some(v.view);
                 let n = v.dropped.to_string();
@@ -343,7 +352,7 @@ impl App {
             move |b| {
                 let mut last = None;
                 for id in ids {
-                    last = Some(b.write_macro(&worker_kb, id)?);
+                    last = Some(b.write_macro(worker_kb.clone(), id)?);
                 }
                 Ok(last)
             },
@@ -376,7 +385,7 @@ impl App {
         };
         let worker_id = id.clone();
         let stored = config.clone();
-        self.jobs.run(move |b| b.set_gamepad_config(&worker_id, profile, config), move |app, r| {
+        self.jobs.run(move |b| b.set_gamepad_config(worker_id.clone(), profile, config), move |app, r| {
             match r {
                 Ok(()) if app.ours(Some(&id)) && app.loaded_profile == Some(profile) => {
                     app.gamepad.base = stored;
@@ -409,9 +418,9 @@ impl App {
         self.jobs.run(
             move |b| -> Result<WriteResult, String> {
                 if let (Some(config), Some(profile)) = (gamepad, profile) {
-                    b.set_gamepad_config(&worker_id, profile, config)?;
+                    b.set_gamepad_config(worker_id.clone(), profile, config)?;
                 }
-                if save { b.save(&worker_id, &edits.changes, &edits.bindings, &edits.hypershift) } else { b.apply(&worker_id, &edits) }
+                if save { b.save(worker_id.clone(), edits.changes.clone(), edits.bindings.clone(), edits.hypershift.clone()) } else { b.apply(worker_id.clone(), edits.clone()) }
             },
             move |app, r| {
                 let mut failed = false;
@@ -446,6 +455,21 @@ impl App {
             },
         );
     }
+}
+
+
+/// A profile file is a few kilobytes; a larger one is not ours and would not fit a request.
+const PROFILE_LIMIT: u64 = 512 * 1024;
+
+fn read_profile(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut text = String::new();
+    file.take(PROFILE_LIMIT + 1).read_to_string(&mut text).map_err(|e| e.to_string())?;
+    if text.len() as u64 > PROFILE_LIMIT {
+        return Err(format!("{} is not a profile file", path.display()));
+    }
+    Ok(text)
 }
 
 #[cfg(test)]

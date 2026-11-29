@@ -5,36 +5,12 @@ use std::fmt::Write;
 
 use razer_core::logged::{self, Entry, Listener};
 use razer_core::packet::ARGS_LEN;
-use razer_core::profiles::RawKey;
 use razer_core::{control, keymap};
-use serde::Serialize;
 
 use crate::device::Device;
 use crate::settings::{DeviceData, Settings};
 
-#[derive(Serialize)]
-pub struct DeviceInfo {
-    pub model: String,
-    pub vid: u16,
-    pub pid: u16,
-    pub interface: i32,
-    pub tid: u8,
-    pub lighting_protocol: String,
-    pub led: u8,
-    pub lamp_array: bool,
-    pub mode: Option<u8>,
-    pub startup_slot: Option<u8>,
-    pub loaded_profile: Option<u32>,
-    pub firmware: Option<String>,
-    pub serial: Option<String>,
-}
-
-#[derive(Serialize)]
-pub struct DevKey {
-    pub name: &'static str,
-    pub normal: Option<RawKey>,
-    pub hypershift: Option<RawKey>,
-}
+pub use easyrazer_api::dto::{DevKey, DeviceInfo};
 
 /// Hands every logged exchange to `send` and keeps the larger log while the mode is on.
 pub fn sync_listener(dev_mode: bool, log_size: usize, id: &str, device: &Device, send: impl Fn(&str, &Entry) + Send + Sync + 'static) {
@@ -58,7 +34,7 @@ pub fn keys(device: &Device, keys: Vec<u8>) -> BTreeMap<u8, DevKey> {
     let Some(p) = device.data().loaded_profile() else { return BTreeMap::new() };
     keys.into_iter()
         .map(|k| {
-            let key = DevKey { name: keymap::name(k).unwrap_or(""), normal: p.data.normal.get(&k).cloned(), hypershift: p.data.hypershift.get(&k).cloned() };
+            let key = DevKey { name: keymap::name(k).unwrap_or("").to_string(), normal: p.data.normal.get(&k).cloned(), hypershift: p.data.hypershift.get(&k).cloned() };
             (k, key)
         })
         .collect()

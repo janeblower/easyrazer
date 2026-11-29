@@ -93,6 +93,7 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gamepad::Layout as _;
 
     #[test]
     fn a_pad_turned_on_says_it_is_missing_and_keys_keep_typing() {

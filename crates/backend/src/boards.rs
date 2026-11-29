@@ -6,12 +6,13 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use hidapi::HidApi;
 use razer_core::control;
 use razer_core::hid::{self, Unit};
-use serde::Serialize;
 
 use crate::device::{Device, Progress, Status};
 use crate::engine::Sink;
 use crate::settings::{self, Settings, Shared};
 use crate::wake;
+
+pub use easyrazer_api::dto::{DeviceEntry, DevicesView};
 
 pub struct Board {
     pub device: Arc<Mutex<Device>>,
@@ -25,23 +26,6 @@ pub struct Board {
 pub struct Hooks {
     pub sink: Arc<dyn Fn(&str) -> Sink + Send + Sync>,
     pub progress: Arc<dyn Fn(&str) -> Progress + Send + Sync>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct DeviceEntry {
-    pub id: String,
-    pub name: String,
-    pub model: String,
-    pub connected: bool,
-    pub driver_mode: bool,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct DevicesView {
-    pub devices: Vec<DeviceEntry>,
-    /// PID of a Razer keyboard without a description.
-    pub unsupported: Option<u16>,
-    pub last: Option<String>,
 }
 
 fn model_name(pid: u16) -> String {

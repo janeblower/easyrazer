@@ -5,8 +5,8 @@ use crate::frame::{self, CLIENT_LIMIT, SERVER_LIMIT};
 use crate::notices::{self, Receiver};
 use crate::pipe::{self, Event, Pipe};
 use crate::{
-    Api, ClientMsg, Helper, Level, PROTO, Request, Role, SERVICE_NAME, ServerMsg, TrayCmd,
-    UNAVAILABLE, lock,
+    Api, ClientMsg, Helper, Level, PROTO, Request, Role, SERVICE_NAME, ServerMsg, TIMED_OUT,
+    TrayCmd, UNAVAILABLE, lock,
 };
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
@@ -18,6 +18,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a call may take before the window stops waiting for it.
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// For calls that read or write a whole keyboard or install drivers.
+const LONG_CALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const LAST_RETRY: Duration = Duration::from_secs(2);
 
@@ -183,6 +187,7 @@ impl Api for Client {
     fn call<T: DeserializeOwned>(&self, req: Request) -> Result<T, String> {
         let id = self.shared.next.fetch_add(1, Ordering::Relaxed);
         let (reply, receiver) = mpsc::channel();
+        let wait = timeout(&req);
         {
             let mut state = lock(&self.shared.state);
             let Some(link) = &state.link else {
@@ -193,8 +198,38 @@ impl Api for Client {
             }
             state.pending.insert(id, reply);
         }
-        let value = receiver.recv().map_err(|_| UNAVAILABLE.to_owned())??;
+        let value = match receiver.recv_timeout(wait) {
+            Ok(value) => value?,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                lock(&self.shared.state).pending.remove(&id);
+                return Err(TIMED_OUT.into());
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(UNAVAILABLE.into()),
+        };
         serde_json::from_value(value).map_err(|e| e.to_string())
+    }
+}
+
+/// How long to wait for `req`: seconds for most, minutes for a full read of a keyboard,
+/// writes to its flash and driver changes.
+fn timeout(req: &Request) -> Duration {
+    use Request::*;
+    match req {
+        read_all { .. }
+        | save { .. }
+        | write_macro { .. }
+        | lighting_write { .. }
+        | write_profile { .. }
+        | load_profile { .. }
+        | free_slot { .. }
+        | set_startup { .. }
+        | set_driver_mode { .. }
+        | install_gamepad_driver { .. }
+        | set_gamepad_driver_boot { .. }
+        | uninstall_gamepad_driver { .. }
+        | update_gamepad_driver { .. }
+        | gamepad_driver_update { .. } => LONG_CALL_TIMEOUT,
+        _ => CALL_TIMEOUT,
     }
 }
 

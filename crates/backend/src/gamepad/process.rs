@@ -6,7 +6,12 @@ use std::io;
 use std::os::windows::io::AsHandle;
 use windows_sys::Win32::System::Threading::{INFINITE, PROCESS_SYNCHRONIZE};
 
+/// Runs `action` with administrator rights: in this process when it has them, as the
+/// service does, otherwise in a copy of it started elevated.
 pub(super) fn driver_action(action: &str) -> Result<(), String> {
+    if crate::hidout::elevated() {
+        return run_action(action);
+    }
     let run = || -> io::Result<()> {
         let mut channel = Channel::create()?;
         let args = format!("{action} {} {}", std::process::id(), channel.name);
@@ -29,7 +34,13 @@ pub fn driver_helper(action: &str, args: &[String]) -> Result<(), String> {
     let mut channel = Channel::open(name, pid).map_err(|e| e.to_string())?;
     let parent = sys::open_process(pid, PROCESS_SYNCHRONIZE).map_err(|e| e.to_string())?;
     channel.wait_connected(parent.as_handle()).map_err(|e| e.to_string())?;
-    let result = match action {
+    let result = run_action(action);
+    channel.send(&ControlMessage::finished(result.as_ref().err().map(String::as_str)), 30_000).map_err(|e| e.to_string())?;
+    result
+}
+
+fn run_action(action: &str) -> Result<(), String> {
+    match action {
         "--gamepad-install" => super::drivers::deploy(false),
         "--gamepad-replace" => super::drivers::deploy(true),
         "--gamepad-update" => super::drivers::upgrade(),
@@ -37,9 +48,7 @@ pub fn driver_helper(action: &str, args: &[String]) -> Result<(), String> {
         "--gamepad-boot-on" => super::drivers::boot(true),
         "--gamepad-boot-off" => super::drivers::boot(false),
         _ => Err(format!("unknown gamepad action {action}")),
-    };
-    channel.send(&ControlMessage::finished(result.as_ref().err().map(String::as_str)), 30_000).map_err(|e| e.to_string())?;
-    result
+    }
 }
 
 fn endpoint(args: &[String]) -> io::Result<(u32, &str)> {

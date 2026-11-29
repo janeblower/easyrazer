@@ -140,7 +140,7 @@ pub fn revert_all(app: &mut App) {
 
 /// Asks before a flash write unless the user turned the question off.
 pub fn write_all(app: &mut App) {
-    if app.jobs.backend().app_settings().confirm_write {
+    if app.settings_view.as_ref().is_none_or(|s| s.confirm_write) {
         app.dialogs.push(Dialog::ConfirmWrite { dont_ask: false });
     } else {
         write_from(app, 0);

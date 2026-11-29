@@ -848,6 +848,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 name = "easyrazer-api"
 version = "0.0.0"
 dependencies = [
+ "razer-core",
  "serde",
  "serde_json",
  "windows-sys 0.61.2",
@@ -857,6 +858,7 @@ dependencies = [
 name = "easyrazer-backend"
 version = "0.0.0"
 dependencies = [
+ "easyrazer-api",
  "getrandom 0.3.4",
  "hidapi",
  "hidshim",
@@ -881,6 +883,7 @@ name = "easyrazer-service"
 version = "0.0.0"
 dependencies = [
  "easyrazer-api",
+ "easyrazer-backend",
  "serde_json",
  "windows-service",
  "windows-sys 0.61.2",
@@ -890,6 +893,7 @@ dependencies = [
 name = "easyrazer-ui"
 version = "0.0.0"
 dependencies = [
+ "easyrazer-api",
  "easyrazer-backend",
  "eframe",
  "egui",

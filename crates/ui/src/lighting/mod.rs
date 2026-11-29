@@ -3,6 +3,7 @@
 mod color;
 mod model;
 
+use easyrazer_api::Api;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -104,7 +105,7 @@ fn send(app: &mut App, save: bool, then: Done) {
     app.lighting.busy = true;
     let worker_id = id.clone();
     let sent = look.clone();
-    app.jobs.run(move |b| if save { b.lighting_write(&worker_id, sent) } else { b.lighting_apply(&worker_id, sent) }, move |app, r| {
+    app.jobs.run(move |b| if save { b.lighting_write(worker_id.clone(), sent) } else { b.lighting_apply(worker_id.clone(), sent) }, move |app, r| {
         app.lighting.busy = false;
         match r {
             Ok(()) if app.ours(Some(&id)) => {
@@ -161,7 +162,7 @@ fn preview(app: &mut App) {
     l.sending = true;
     l.sent_at = Some(Instant::now());
     let worker_id = id.clone();
-    app.jobs.run(move |b| b.lighting_preview(&worker_id, &look), move |app, r| {
+    app.jobs.run(move |b| b.lighting_preview(worker_id.clone(), look.clone()), move |app, r| {
         app.lighting.sending = false;
         if let Err(e) = r
             && app.ours(Some(&id))
@@ -178,7 +179,7 @@ fn load(app: &mut App) {
         app.lighting.layout = api::lighting_layout();
     }
     let worker_id = id.clone();
-    app.jobs.run(move |b| b.lighting_state(&worker_id), move |app, r: Result<LightingState, String>| match r {
+    app.jobs.run(move |b| b.lighting_state(worker_id.clone()), move |app, r: Result<LightingState, String>| match r {
         Ok(s) if app.ours(Some(&id)) => {
             let l = &mut app.lighting;
             l.groups = model::groups(&s.effects);
@@ -201,7 +202,7 @@ fn load(app: &mut App) {
 fn set_delegated(app: &mut App, on: bool) {
     let Some(id) = app.keyboard.clone() else { return };
     let worker_id = id.clone();
-    app.jobs.run(move |b| b.set_lighting_delegated(&worker_id, on), move |app, r| match r {
+    app.jobs.run(move |b| b.set_lighting_delegated(worker_id.clone(), on), move |app, r| match r {
         Ok(()) if app.ours(Some(&id)) => {
             app.lighting.delegated = on;
             app.lighting.message = app.t(if on { "lighting.dlDelegated" } else { "lighting.dlTaken" });

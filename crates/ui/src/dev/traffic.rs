@@ -1,5 +1,6 @@
 //! The traffic log: every exchange with the keyboard, filtered, and the one picked in detail.
 
+use easyrazer_api::Api;
 use easyrazer_backend::settings::DevTraffic;
 use egui::{RichText, Ui};
 use egui_extras::{Column, TableBuilder};
@@ -154,7 +155,7 @@ pub fn ui(app: &mut App, ui: &mut Ui) {
     shown(app, ui);
     let after = app.dev.traffic.view();
     if after != before
-        && let Err(e) = app.jobs.backend().set_dev_traffic(after)
+        && let Err(e) = app.jobs.service().set_dev_traffic(after)
     {
         app.show_error(e);
     }

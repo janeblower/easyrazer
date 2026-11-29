@@ -1,9 +1,13 @@
 //! The service's life: under the SCM or in a console, serving the pipe until told to stop.
 
 use crate::data;
-use easyrazer_api::{Handler, PIPE_NAME, Peer, SERVICE_NAME, Server};
+use crate::hub::{Live, Pump};
+use easyrazer_api::{PIPE_NAME, SERVICE_NAME, Server};
+use easyrazer_backend::serve::Service;
+use easyrazer_backend::{Backend, device, settings};
 use std::ffi::OsString;
 use std::io;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
@@ -32,26 +36,15 @@ pub enum Control {
     Power(PowerEventParam),
 }
 
-struct Service;
-
-impl Handler for Service {
-    fn ping(&self, _: &Peer) -> Result<String, String> {
-        Ok("pong".into())
-    }
-
-    fn echo_high(&self, _: &Peer, text: String) -> Result<String, String> {
-        Ok(text)
-    }
-
-    fn log(&self, line: &str) {
-        info!("{line}");
-    }
-}
-
-fn prepare_data(console: bool) {
+/// Readies the data directory and returns it; `None` leaves the settings where a user's copy
+/// of the app keeps them, as for a console run without administrator rights.
+fn prepare_data(console: bool) -> Option<PathBuf> {
     let root = match data::root() {
         Ok(root) => root,
-        Err(e) => return error!("no ProgramData: {e}"),
+        Err(e) => {
+            error!("no ProgramData: {e}");
+            return None;
+        }
     };
     match data::prepare(&root) {
         Ok(prepared) => {
@@ -64,9 +57,43 @@ fn prepare_data(console: bool) {
                 let (root, used) = (root.display(), prepared.root.display());
                 error!("could not move untrusted {root} aside; using {used}");
             }
+            Some(prepared.root)
         }
-        Err(e) => error!("cannot prepare {}: {e}", root.display()),
+        Err(e) => {
+            error!("cannot prepare {}: {e}", root.display());
+            None
+        }
     }
+}
+
+/// A keyboard left in driver mode types nothing, so a panic of the thread that runs the
+/// service hands every keyboard back to its firmware before the process goes.
+fn release_on_panic() {
+    static SERVING: OnceLock<std::thread::ThreadId> = OnceLock::new();
+    let _ = SERVING.set(std::thread::current().id());
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if SERVING.get() == Some(&std::thread::current().id()) {
+            device::release_keyboard();
+        }
+        default(info);
+    }));
+}
+
+/// Readies the engine with its settings in `data`; `Backend::start` then watches keyboards.
+fn start_backend(
+    data: Option<PathBuf>,
+    console: bool,
+) -> io::Result<(Arc<Backend>, mpsc::Receiver<easyrazer_api::Event>)> {
+    if let Some(data) = data {
+        settings::use_dir(data);
+    }
+    // A service has no user's desktop to type into; a console run is on one.
+    device::set_send_input(console);
+    if !console && let Err(e) = crate::sys::enable_privilege("SeShutdownPrivilege") {
+        error!("cannot enable the sleep key: {e}");
+    }
+    Backend::new().map_err(io::Error::other)
 }
 
 /// The name is held by someone else: an earlier instance still closing, or a squatter.
@@ -86,12 +113,15 @@ fn serve(
     stopping: impl FnOnce(),
 ) -> io::Result<()> {
     crate::log::init(None, console);
-    prepare_data(console);
+    let data = prepare_data(console);
     info!("EasyRazer service {VERSION} starting");
+    release_on_panic();
     let mut running = Some(running);
-    let server = loop {
-        match Server::start(PIPE_NAME, VERSION, Arc::new(Service)) {
-            Ok(server) => break server,
+    // The engine starts only once the name is ours: a squatter holding it gets no keyboard
+    // driven behind its back.
+    let claimed = loop {
+        match Server::claim(PIPE_NAME) {
+            Ok(claimed) => break claimed,
             Err(e) if name_taken(&e) => error!("cannot create {PIPE_NAME}: {e}"),
             Err(e) => {
                 error!("cannot serve {PIPE_NAME}: {e}");
@@ -112,20 +142,40 @@ fn serve(
     if let Some(running) = running.take() {
         running();
     }
+    let (backend, events) = start_backend(data, console).inspect_err(|e| {
+        error!("cannot start the engine: {e}");
+    })?;
+    let live = Arc::new(Live::new());
+    let sees = live.clone();
+    let service = Arc::new(Service::new(
+        backend.clone(),
+        Box::new(move |peer| sees.sees_input(peer)),
+        |line| info!("{line}"),
+    ));
+    let server = Arc::new(claimed.serve(VERSION, service).inspect_err(|e| {
+        error!("cannot serve {PIPE_NAME}: {e}");
+    })?);
+    let pump = Pump::start(events, Arc::downgrade(&server), live.clone()).inspect_err(|e| {
+        error!("cannot start the event hub: {e}");
+    })?;
+    backend.start(false);
     info!("serving {PIPE_NAME}");
     for control in controls {
         match control {
             Control::Stop => break,
             Control::Session(change) => {
                 let session = change.notification.session_id;
-                info!("session {session}: {:?}", change.reason)
+                info!("session {session}: {:?}", change.reason);
+                live.session_changed(&change);
             }
             Control::Power(event) => info!("power: {event:?}"),
         }
     }
     info!("stopping");
     stopping();
+    drop(pump);
     drop(server);
+    backend.shutdown();
     info!("stopped");
     Ok(())
 }

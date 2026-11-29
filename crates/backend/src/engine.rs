@@ -23,6 +23,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{WHEEL_DELTA, XBUTTON1, XBUTTON2};
 
+use crate::gamepad::Layout as _;
 use crate::hidout::{self, Out, Typed, Way};
 use crate::sys;
 

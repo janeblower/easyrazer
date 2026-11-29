@@ -37,10 +37,20 @@ macro_rules! api {
         }
 
         impl Request {
+            /// Every method by name, with the lowest client level allowed to call it.
+            pub const METHODS: &'static [(&'static str, $crate::Level)] =
+                &[$((stringify!($name), api!(@level $level)),)*];
+
             /// The lowest client level allowed to make this request.
             pub fn level(&self) -> $crate::Level {
                 match self {
                     $(Request::$name { .. } => api!(@level $level),)*
+                }
+            }
+
+            pub fn name(&self) -> &'static str {
+                match self {
+                    $(Request::$name { .. } => stringify!($name),)*
                 }
             }
         }
@@ -62,10 +72,18 @@ macro_rules! api {
         pub trait Handler: Send + Sync + 'static {
             $(
                 $(#[$meta])*
+                #[cfg(not(test))]
                 fn $name(&self, peer: &$crate::Peer, $($arg: $ty),*) -> Result<$ret, String>;
+
+                // The crate's own tests serve only the methods they exercise.
+                $(#[$meta])*
+                #[cfg(test)]
+                #[allow(unused_variables)]
+                fn $name(&self, peer: &$crate::Peer, $($arg: $ty),*) -> Result<$ret, String> {
+                    Err(concat!(stringify!($name), " is not served here").into())
+                }
             )*
 
-            fn helper(&self, _peer: &$crate::Peer, _msg: $crate::Helper) {}
 
             /// Connection-level events worth a line in the service log.
             fn log(&self, _line: &str) {}

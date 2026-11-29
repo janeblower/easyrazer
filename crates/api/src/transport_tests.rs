@@ -129,6 +129,12 @@ fn medium_client_is_denied_high_requests() {
     assert_eq!(client.level(), Some(Level::Medium));
     assert_eq!(client.ping().unwrap(), "pong");
     assert_eq!(client.echo_high("x".into()).unwrap_err(), ACCESS_DENIED);
+    assert_eq!(client.set_language("ru".into()).unwrap_err(), ACCESS_DENIED);
+    assert_eq!(
+        client.set_driver_mode("k".into(), true).unwrap_err(),
+        ACCESS_DENIED
+    );
+    assert_eq!(client.devices().unwrap_err(), ACCESS_DENIED);
 }
 
 #[test]
@@ -218,6 +224,16 @@ fn server_outside_session_zero_is_rejected() {
     options.trust = Trust::Service;
     let err = Client::connect(options).err().unwrap();
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn a_claimed_name_is_held_until_served() {
+    let name = name();
+    let claimed = Server::claim(&name).unwrap();
+    assert!(Server::start(&name, "test", Test::new(Mode::Plain)).is_err());
+    let _server = claimed.serve("test", Test::new(Mode::Plain)).unwrap();
+    let (client, _) = Client::connect(options(&name)).unwrap();
+    assert_eq!(client.ping().unwrap(), "pong");
 }
 
 #[test]
