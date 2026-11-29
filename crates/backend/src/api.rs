@@ -162,6 +162,25 @@ impl Backend {
         }));
     }
 
+    /// While `on`, a window above the user's own level has the focus or a secure desktop is up,
+    /// as only the service's trusted watcher can tell: the engines type each key as itself, or
+    /// nothing, with no bindings, macros, Fn layer or media keys. Anything else could type there
+    /// what the user never would, from a config any High process may write.
+    pub fn set_plain(&self, on: bool) {
+        device::set_plain(on);
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            for (_, d) in self.boards.all() {
+                lock(&d).set_plain();
+            }
+        }));
+    }
+
+    /// Engines also type only what the keys are whenever `guard` says so, asked before each of
+    /// their outputs, macro steps included: `set_plain` comes a moment later. Set once.
+    pub fn plain_while(&self, guard: impl Fn() -> bool + Send + Sync + 'static) {
+        device::plain_while(guard);
+    }
+
     /// Some keyboard is set to driver mode.
     pub fn driver_mode(&self) -> bool {
         self.settings().devices.values().any(|d| d.driver_mode)

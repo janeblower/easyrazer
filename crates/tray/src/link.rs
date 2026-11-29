@@ -1,11 +1,11 @@
 //! The helper's talk with the service: what it reports, and what it does when told.
 
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
 
 use easyrazer_api::dto::{TrayInfo, UnitInfo};
 use easyrazer_api::{Api, Client, Event, Helper, Notice, Notices, TrayCmd};
-use easyrazer_backend::{fallback, focus, sys, wheel};
+use easyrazer_backend::{fallback, sys, wheel};
 use razer_core::devices;
 use razer_core::hid::Unit;
 
@@ -25,13 +25,11 @@ pub enum Ui {
 pub struct Link {
     client: Arc<Client>,
     ui: Sender<Ui>,
-    /// What the service was last told of the focused window.
-    blocked: Mutex<bool>,
     wake: Box<dyn Fn() + Send + Sync>,
 }
 
 impl Link {
-    /// Reports focus and wheel turns to the service and acts on what it sends, until the
+    /// Reports wheel turns to the service and acts on what it sends, until the
     /// helper ends. `wake` makes the message loop look at what was queued for it.
     pub fn start(
         client: Arc<Client>,
@@ -42,7 +40,6 @@ impl Link {
         let link = Arc::new(Self {
             client,
             ui,
-            blocked: Mutex::new(false),
             wake: Box::new(wake),
         });
         let turns = link.clone();
@@ -51,13 +48,7 @@ impl Link {
             turns.client.helper(Helper::Wheel { unit, notches });
         });
         link.report();
-        let (focus, hear) = (link.clone(), link.clone());
-        std::thread::spawn(move || {
-            for blocked in focus::watch() {
-                *focus.blocked.lock().unwrap_or_else(|e| e.into_inner()) = blocked;
-                focus.client.helper(Helper::Focus { blocked });
-            }
-        });
+        let hear = link.clone();
         std::thread::spawn(move || hear.listen(&notices));
         link
     }
@@ -69,8 +60,6 @@ impl Link {
             delay: delay.min(3) as u8,
             speed: speed.min(31) as u8,
         });
-        let blocked = *self.blocked.lock().unwrap_or_else(|e| e.into_inner());
-        self.client.helper(Helper::Focus { blocked });
     }
 
     fn listen(&self, notices: &Notices) {

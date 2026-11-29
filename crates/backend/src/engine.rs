@@ -113,7 +113,9 @@ impl EngineHandle {
         drop(runtime);
         sys::opt_out_of_power_throttling();
         let timer = sys::TimerResolution::acquire();
-        let engine = Arc::new(Mutex::new(Engine::new(cfg)));
+        let mut engine = Engine::new(cfg);
+        engine.set_plain(crate::device::plain());
+        let engine = Arc::new(Mutex::new(engine));
         let stop = Arc::new(AtomicBool::new(false));
         let out = Arc::new(Out::default());
         hidout::register(&out, &sink);
@@ -164,6 +166,14 @@ impl EngineHandle {
             e.set_config(cfg);
             released
         };
+        emit(&released, &self.sink, &mut way, None);
+    }
+
+    /// Each key types itself or nothing while `on`; what is held that a key would not type
+    /// itself goes up now, so nothing stays pressed across the switch.
+    pub fn set_plain(&self, on: bool) {
+        let mut way = self.out.lock();
+        let released = lock(&self.engine).set_plain(on);
         emit(&released, &self.sink, &mut way, None);
     }
 
@@ -305,7 +315,11 @@ fn read(dev: &HidDevice, engine: &Mutex<Engine>, stop: &AtomicBool, sink: &Sink,
             if stop.load(Ordering::SeqCst) {
                 return;
             }
-            pass(&mut e, way.active(), &feed, &buf[..n], now)
+            // Before anything is typed, macro steps included: the context may have turned
+            // privileged since the service last said so.
+            let mut batch = e.set_plain(crate::device::plain());
+            batch.extend(pass(&mut e, way.active(), &feed, &buf[..n], now));
+            batch
         };
         emit(&batch, sink, &mut way, Some(now));
     }

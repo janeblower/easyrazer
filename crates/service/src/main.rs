@@ -6,12 +6,14 @@ mod data;
 mod desktop;
 mod hub;
 mod launch;
+mod observer;
 mod run;
 mod scm;
 mod sessions;
 mod sys;
 mod tray;
 mod update;
+mod watch;
 
 use std::process::ExitCode;
 
@@ -22,6 +24,7 @@ fn main() -> ExitCode {
     let result = match command.as_deref() {
         Some("run") => run::dispatch().map_err(std::io::Error::other),
         Some("--console") => run::console(),
+        Some(observer::WATCH) => observer::run(),
         Some("install") => scm::install(),
         Some("uninstall") => scm::uninstall(),
         Some("start") => scm::start(),

@@ -14,7 +14,7 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, SID_AND_ATTRIBUTES, SecurityImpersonation,
     SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
     TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel,
-    TokenPrimary, TokenUser,
+    TokenPrimary, TokenSessionId, TokenUser,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
@@ -24,7 +24,8 @@ use windows_sys::Win32::System::RemoteDesktop::{
     WTS_SESSION_INFOW,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetProcessTimes,
+    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
+    GetCurrentProcess, GetProcessTimes,
     OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
     PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW, STARTUPINFOW, WaitForSingleObject,
@@ -37,7 +38,7 @@ fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
     text.encode_wide().chain(Some(0)).collect()
 }
 
-fn owned(handle: HANDLE) -> OwnedHandle {
+pub(super) fn owned(handle: HANDLE) -> OwnedHandle {
     // SAFETY: callers pass a handle they just opened and own nowhere else.
     unsafe { OwnedHandle::from_raw_handle(handle) }
 }
@@ -212,7 +213,11 @@ pub fn process_integrity(pid: u32) -> io::Result<u32> {
     let mut token: HANDLE = ptr::null_mut();
     // SAFETY: the process handle is open; `token` receives a handle we then own.
     check(unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) })?;
-    let token = owned(token);
+    token_integrity(&owned(token))
+}
+
+/// The integrity RID of `token`.
+pub fn token_integrity(token: &OwnedHandle) -> io::Result<u32> {
     let mut buffer = [0u64; 16];
     let mut size = 0;
     // SAFETY: the buffer is writable for the size passed.
@@ -249,14 +254,55 @@ pub fn sessions() -> io::Result<Vec<u32>> {
     Ok(ids)
 }
 
+/// A primary copy of this process's own token, SYSTEM's, moved to `session`: what the watcher
+/// runs with there. Moving a token needs `SeTcbPrivilege`, which the service has.
+pub fn system_token_in(session: u32) -> io::Result<OwnedHandle> {
+    let mut own: HANDLE = ptr::null_mut();
+    // SAFETY: the pseudo handle of this process needs no closing; `own` receives a handle we own.
+    check(unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &mut own)
+    })?;
+    let own = owned(own);
+    let mut copy: HANDLE = ptr::null_mut();
+    let access = TOKEN_QUERY
+        | TOKEN_DUPLICATE
+        | TOKEN_ASSIGN_PRIMARY
+        | TOKEN_ADJUST_DEFAULT
+        | TOKEN_ADJUST_SESSIONID;
+    // SAFETY: the source token is open; `copy` receives a handle we then own.
+    check(unsafe {
+        DuplicateTokenEx(
+            own.as_raw_handle(),
+            access,
+            ptr::null(),
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut copy,
+        )
+    })?;
+    let copy = owned(copy);
+    // SAFETY: the token is open with TOKEN_ADJUST_SESSIONID and the value is a live u32.
+    check(unsafe {
+        SetTokenInformation(
+            copy.as_raw_handle(),
+            TokenSessionId,
+            (&raw const session).cast(),
+            size_of::<u32>() as u32,
+        )
+    })?;
+    Ok(copy)
+}
+
 /// Starts `exe` with `command_line` as `token`'s user on its interactive desktop. Nothing of
-/// this process's is inherited: no handles, no environment, no directory.
+/// this process's is inherited: no handles, no environment, no directory. A `hidden` console
+/// program gets no console window.
 pub fn spawn_as(
     token: &OwnedHandle,
     exe: &Path,
     command_line: &str,
     environment: &[u16],
     directory: &Path,
+    hidden: bool,
 ) -> io::Result<Child> {
     let exe = wide(exe.as_os_str());
     let mut command: Vec<u16> = command_line.encode_utf16().chain(Some(0)).collect();
@@ -278,7 +324,9 @@ pub fn spawn_as(
             ptr::null(),
             ptr::null(),
             0,
-            CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_PROCESS_GROUP,
+            CREATE_UNICODE_ENVIRONMENT
+                | CREATE_NEW_PROCESS_GROUP
+                | if hidden { CREATE_NO_WINDOW } else { 0 },
             environment.as_ptr().cast(),
             directory.as_ptr(),
             &startup,

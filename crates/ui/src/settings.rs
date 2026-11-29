@@ -205,6 +205,11 @@ fn key_path_row(app: &App, ui: &mut Ui) {
     row(ui, &app.t("keyboard.path"), hint.as_deref(), WIDE, |ui| {
         ui.label(RichText::new(text).color(color));
     });
+    // Only the virtual keyboard keeps UAC and admin windows to plain keys; the firmware types
+    // there with whatever remaps its flash holds.
+    if !line.driver {
+        ui.add(egui::Label::new(RichText::new(app.t("keyboard.firmwareTypes")).small().color(theme::WARN)).wrap());
+    }
 }
 
 fn driver_group(app: &mut App, ui: &mut Ui) {

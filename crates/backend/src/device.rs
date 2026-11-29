@@ -1006,6 +1006,13 @@ impl Device {
         }
     }
 
+    /// Types only what the keys are while `on`; see `Backend::set_plain`.
+    pub fn set_plain(&mut self) {
+        if let Some(e) = &self.engine {
+            e.set_plain(crate::device::plain());
+        }
+    }
+
     /// Brings the engine in line with `set_parked`.
     pub fn park_changed(&mut self) {
         self.sync_engine();
@@ -1306,6 +1313,25 @@ static BLOCKED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn set_blocked(blocked: bool) {
     BLOCKED.store(blocked, Ordering::Relaxed);
+}
+
+static PLAIN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_plain(on: bool) {
+    PLAIN.store(on, Ordering::Relaxed);
+}
+
+type Guard = Box<dyn Fn() -> bool + Send + Sync>;
+
+static GUARD: std::sync::OnceLock<Guard> = std::sync::OnceLock::new();
+
+pub(crate) fn plain_while(guard: impl Fn() -> bool + Send + Sync + 'static) {
+    let _ = GUARD.set(Box::new(guard));
+}
+
+/// Whether engines type only what the keys are now.
+pub(crate) fn plain() -> bool {
+    PLAIN.load(Ordering::Relaxed) || GUARD.get().is_some_and(|guard| guard())
 }
 
 pub fn send_input_allowed() -> bool {
