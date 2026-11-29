@@ -6,15 +6,16 @@ use crate::launch::Launcher;
 use crate::run::VERSION;
 use easyrazer_api::dto::UpdateStage;
 use easyrazer_api::{Event, Level, Peer, Role, Server};
-use easyrazer_sys::{download_with, sha256, updates};
+use easyrazer_sys::{download_with, sha256_reader, updates};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
 };
@@ -23,10 +24,17 @@ use windows_sys::Win32::System::Threading::{
 const INSTALLER_LIMIT: usize = 256 * 1024 * 1024;
 const SUMS_LIMIT: usize = 64 * 1024;
 const REOPEN: &str = "reopen";
+/// The installer's own temporary files: SYSTEM and administrators only, unlike `C:\Windows\Temp`.
+const TMP: &str = "tmp";
+const FILE_SHARE_READ: u32 = 1;
+/// An installer that runs this long has hung; the service is free to try again.
+const INSTALL_WAIT: Duration = Duration::from_secs(15 * 60);
+const INSTALL_POLL: Duration = Duration::from_millis(500);
 /// A window to reopen is wanted only right after the update, not after a long outage.
 const REOPEN_FRESH: Duration = Duration::from_secs(10 * 60);
 const REOPEN_TRIES: u32 = 20;
 const REOPEN_EVERY: Duration = Duration::from_secs(3);
+const CLEAR_TRIES: u32 = 20;
 
 /// Where releases come from. Release builds know only GitHub; a debug build can read a folder
 /// named by `EASYRAZER_UPDATE_DIR` (a `tag` file and the assets), to try an update offline.
@@ -111,18 +119,19 @@ impl Updater {
             return Err("an update is already running".into());
         }
         let this = self.clone();
-        let who = Who {
+        // Only a window comes back; a command line asked for the update from no window.
+        let who = (peer.role == Role::Window).then(|| Who {
             session: peer.session,
             sid: peer.sid.clone(),
-        };
+        });
         let spawned = std::thread::Builder::new()
             .name("update".into())
             .spawn(move || {
-                if let Err(e) = this.run(&dir, &who) {
+                if let Err(e) = this.run(&dir, who.as_ref()) {
                     error!("update failed: {e}");
                     this.report(UpdateStage::Failed(e));
-                    this.busy.store(false, Ordering::Release);
                 }
+                this.busy.store(false, Ordering::Release);
             });
         spawned.map(|_| ()).map_err(|e| {
             self.busy.store(false, Ordering::Release);
@@ -136,7 +145,7 @@ impl Updater {
         }
     }
 
-    fn run(&self, dir: &Path, who: &Who) -> Result<(), String> {
+    fn run(&self, dir: &Path, who: Option<&Who>) -> Result<(), String> {
         let source = Source::current();
         let tag = source.latest()?;
         updates::check_update(&tag, VERSION)?;
@@ -160,22 +169,35 @@ impl Updater {
         })?;
         self.report(UpdateStage::Verifying);
         updates::verify(&data, &sums, name)?;
+        let expected = updates::listed_sum(&sums, name).ok_or("the checksum vanished")?;
         clear(dir);
+        let tmp = dir.join(TMP);
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).map_err(|e| format!("no temporary directory: {e}"))?;
         let installer = dir.join(unique_name(&tag));
         write_new(&installer, &data).map_err(|e| format!("cannot keep the installer: {e}"))?;
-        // What runs is what was checked, not what a full disk or a stray write left behind.
-        let kept = fs::read(&installer).map_err(|e| e.to_string())?;
-        if sha256(&kept).map_err(|e| e.to_string())? != sha256(&data).map_err(|e| e.to_string())? {
+        drop(data);
+        // Held until the installer ends, nobody else can write to or delete it meanwhile; what
+        // runs is what the disk gave back, checked against the same sum.
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&installer)
+            .map_err(|e| format!("cannot open the installer: {e}"))?;
+        if sha256_reader(&held).map_err(|e| e.to_string())? != expected {
             return Err("the installer changed on disk".into());
         }
-        drop((data, kept));
-        let _ = fs::write(dir.join(REOPEN), who.text());
+        if let Some(who) = who {
+            let _ = fs::write(dir.join(REOPEN), who.text());
+        }
         self.report(UpdateStage::Installing);
         let log = dir.join("setup.log");
         let mut child = Command::new(&installer)
             .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
             .arg(format!("/LOG={}", log.display()))
             .current_dir(dir)
+            .env("TEMP", &tmp)
+            .env("TMP", &tmp)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -184,13 +206,32 @@ impl Updater {
             .spawn()
             .map_err(|e| format!("cannot start the installer: {e}"))?;
         info!("installer {} runs (pid {})", installer.display(), child.id());
-        // Past a successful install nobody reads this: the installer has stopped the service.
-        let status = child.wait().map_err(|e| e.to_string())?;
+        let outcome = wait(&mut child);
+        drop(held);
+        // A successful install stops this service before the installer ends, so reaching
+        // here means the installer failed, hung, or left the service alone.
         let _ = fs::remove_file(dir.join(REOPEN));
-        Err(format!(
-            "the installer ended with {status}; see {}",
-            log.display()
-        ))
+        match outcome? {
+            status if status.success() => {
+                info!("the installer finished without stopping the service");
+                Ok(())
+            }
+            status => Err(format!("the installer ended with {status}; see {}", log.display())),
+        }
+    }
+}
+
+fn wait(child: &mut std::process::Child) -> Result<std::process::ExitStatus, String> {
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if started.elapsed() > INSTALL_WAIT => {
+                return Err("the installer did not finish in time".into());
+            }
+            Ok(None) => std::thread::sleep(INSTALL_POLL),
+            Err(e) => return Err(e.to_string()),
+        }
     }
 }
 
@@ -237,6 +278,21 @@ fn clear(dir: &Path) {
     }
 }
 
+/// The installer that updated us may still be running, and then keeps its file and its
+/// temporary directory; they go once it ends.
+fn clear_after_installer(dir: &Path) {
+    for _ in 0..CLEAR_TRIES {
+        clear(dir);
+        let _ = fs::remove_dir_all(dir.join(TMP));
+        let left = fs::read_dir(dir)
+            .is_ok_and(|mut e| e.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().starts_with("setup-"))));
+        if !left && !dir.join(TMP).exists() {
+            return;
+        }
+        std::thread::sleep(REOPEN_EVERY);
+    }
+}
+
 /// After an update the window that was open comes back; the file the old service left says
 /// whose. Runs on the new service's start, off its thread: the session may not be ready yet.
 pub fn reopen_window(updater: &Updater, launcher: Arc<Launcher>) {
@@ -253,8 +309,7 @@ pub fn reopen_window(updater: &Updater, launcher: Arc<Launcher>) {
         if let (true, Some(who)) = (fresh, who) {
             reopen(&launcher, who);
         }
-        // The installer that just ran may have been busy a moment ago.
-        clear(&dir);
+        clear_after_installer(&dir);
     });
 }
 
