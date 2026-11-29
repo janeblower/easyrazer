@@ -15,7 +15,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/janeblower/easyrazer/releases/latest/download/EasyRazer.exe"><b>Download</b></a> ·
+  <a href="https://github.com/janeblower/easyrazer/releases/latest/download/EasyRazer-setup-x64.exe"><b>Download</b></a> ·
+  <a href="https://github.com/janeblower/easyrazer/releases/latest/download/EasyRazer-setup-arm64.exe">ARM64</a> ·
   <a href="docs/en/usage.md">User guide</a> ·
   <a href="docs/ru/README.md">Русский</a>
 </p>

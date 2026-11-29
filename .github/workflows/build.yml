@@ -82,14 +82,22 @@ jobs:
           mkdir stage
           cp target/${{ matrix.target }}/release/{easyrazer,easyrazer-tray,easyrazer-service}.exe LICENSES.txt stage/
           echo "VERSION=$version" >> "$GITHUB_ENV"
+      # The official installer of a pinned Inno Setup, checked against the checksum kept here;
+      # whatever the runner image or a package feed carries is not used.
       - name: Installer
         shell: pwsh
+        env:
+          INNO_VERSION: "6.7.4"
+          INNO_SHA256: a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c
         run: |
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
-            choco install innosetup --version=6.7.4 -y --no-progress
-          }
-          & $iscc /Qp "/DArch=${{ matrix.arch }}" "/DSrc=$PWD\stage" "/DAppVersion=$env:VERSION" "/DOut=$PWD" installer\easyrazer.iss
+          $setup = "$env:RUNNER_TEMP\innosetup-$env:INNO_VERSION.exe"
+          Invoke-WebRequest "https://github.com/jrsoftware/issrc/releases/download/is-$($env:INNO_VERSION.Replace('.', '_'))/innosetup-$env:INNO_VERSION.exe" -OutFile $setup
+          if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne $env:INNO_SHA256.ToUpper()) { throw "innosetup checksum mismatch" }
+          $inno = "$env:RUNNER_TEMP\inno"
+          Start-Process $setup -Wait -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/DIR=$inno"
+          $file = "0.0.0.0"
+          if ($env:VERSION -match '^(\d+)\.(\d+)\.(\d+)') { $file = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0" }
+          & "$inno\ISCC.exe" /Qp "/DArch=${{ matrix.arch }}" "/DSrc=$PWD\stage" "/DAppVersion=$env:VERSION" "/DFileVersion=$file" "/DOut=$PWD" installer\easyrazer.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v7
         with:
