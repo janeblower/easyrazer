@@ -9,7 +9,7 @@ use razer_core::devices::DeviceSpec;
 use razer_core::profiles::{self as slots, Snapshot};
 use razer_core::transport::{Error, Transport};
 
-use crate::settings::{DeviceData, Profile, SnapTap};
+use crate::settings::{DeviceData, Profile};
 
 /// Reads uncached listed slots, drops gone ones, imports slots no profile owns.
 pub fn sync_slots(
@@ -48,7 +48,7 @@ pub fn sync_slots(
             let mut data = s.slots[&k].clone();
             data.bind_snap_tap();
             data.bind_gamepad_toggle();
-            s.profiles.push(Profile { id, name, slot: Some(k), data, rapid: BTreeMap::new(), snap_tap: SnapTap::default(), gamepad: Default::default(), continuous: false, custom: None });
+            s.profiles.push(Profile { id, name, slot: Some(k), data, untrusted: true, ..Profile::default() });
         }
     }
     if s.loaded_profile().is_none() {
@@ -262,6 +262,7 @@ mod tests {
         assert_eq!(names, [("default", Some(1)), ("Slot 3", Some(3))]);
         assert_eq!(s.loaded_profile().unwrap().slot, Some(1));
         assert_eq!(s.slots.len(), 2);
+        assert!(s.profiles.iter().all(|p| p.untrusted), "what the flash held waits to be accepted");
     }
 
     #[test]

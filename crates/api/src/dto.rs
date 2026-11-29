@@ -58,6 +58,10 @@ pub struct Status {
     /// in privileged contexts.
     #[serde(default)]
     pub depth_shared: bool,
+    /// The loaded profile was read from the keyboard and not accepted yet: the engine does not
+    /// run its remaps, mouse buttons and macros.
+    #[serde(default)]
+    pub untrusted: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

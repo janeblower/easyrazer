@@ -168,7 +168,7 @@ pub fn import(d: &mut DeviceData, f: ProfileFile) -> Result<Imported, Refused> {
 
     let name = profiles::free_name(d, &name, |n| if n == 1 { String::new() } else { format!(" ({n})") });
     let id = d.new_profile_id();
-    d.profiles.push(Profile { id, name: name.clone(), slot: None, data, rapid, snap_tap, gamepad, continuous, custom });
+    d.profiles.push(Profile { id, name: name.clone(), slot: None, data, rapid, snap_tap, gamepad, continuous, custom, untrusted: false });
     d.macros = library;
     Ok(Imported { id, name, dropped: dropped.len() })
 }

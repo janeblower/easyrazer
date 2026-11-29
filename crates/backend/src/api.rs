@@ -290,7 +290,7 @@ impl Backend {
     /// The status of a keyboard not attached this session, or of none at all.
     fn idle_status(&self, id: Option<String>, synapse: bool) -> Status {
         let driver_mode = self.settings().device(id.as_deref()).driver_mode;
-        Status { id, device: false, synapse, driver_mode, profile: None, profile_name: None, model: None, verified: true, analog: None, error: None, depth_shared: false }
+        Status { id, device: false, synapse, driver_mode, profile: None, profile_name: None, model: None, verified: true, analog: None, error: None, depth_shared: false, untrusted: false }
     }
 
     pub fn status(&self, id: Option<String>) -> Status {
@@ -617,6 +617,10 @@ impl Backend {
 
     pub fn free_slot(&self, id: &str, profile: u32) -> Result<ProfilesView, String> {
         self.with_profiles(id, |d| d.free_slot(profile))
+    }
+
+    pub fn trust_profile(&self, id: &str, profile: u32, accept: bool) -> Result<ProfilesView, String> {
+        self.with_profiles(id, |d| d.trust_profile(profile, accept))
     }
 
     pub fn write_profile(&self, id: &str, profile: u32) -> Result<ProfilesView, String> {

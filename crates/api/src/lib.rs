@@ -397,6 +397,7 @@ mod reply_tests {
             }),
             error: Some("x".into()),
             depth_shared: true,
+            untrusted: true,
         }
     }
 

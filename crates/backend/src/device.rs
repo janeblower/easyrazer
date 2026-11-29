@@ -21,6 +21,7 @@ use razer_core::profiles::{self as slots, RawKey, Snapshot};
 use razer_core::layout::{self, Board};
 use razer_core::{control, trigger};
 
+use crate::distrust;
 use crate::dynamic_lighting;
 use crate::engine::{self, EngineHandle, MenuListener, Sink};
 use crate::i18n;
@@ -402,7 +403,7 @@ impl Device {
             let driver_mode = self.data().driver_mode;
             let (profile, profile_name) = self.data().loaded_profile().map_or((None, None), |p| (Some(p.id), Some(p.name.clone())));
             let spec = self.last_spec;
-            return Status { id: self.id.clone(), device: false, synapse, driver_mode, profile, profile_name, model: spec.map(|d| d.name.clone()), verified: spec.is_none_or(|d| d.verified), analog: spec.map(|d| AnalogInfo::from(&d.analog)), error, depth_shared: false };
+            return Status { id: self.id.clone(), device: false, synapse, driver_mode, profile, profile_name, model: spec.map(|d| d.name.clone()), verified: spec.is_none_or(|d| d.verified), analog: spec.map(|d| AnalogInfo::from(&d.analog)), error, depth_shared: false, untrusted: false };
         }
         let (profile, profile_name) = match self.data().loaded_profile() {
             Some(p) if self.synced => (Some(p.id), Some(p.name.clone())),
@@ -421,7 +422,8 @@ impl Device {
             self.restore();
         }
         let depth_shared = self.depth_shared && self.data().driver_mode;
-        Status { id: self.id.clone(), device: true, synapse, driver_mode: self.data().driver_mode, profile, profile_name, model, verified, analog, error, depth_shared }
+        let untrusted = self.data().loaded_profile().is_some_and(|p| p.untrusted);
+        Status { id: self.id.clone(), device: true, synapse, driver_mode: self.data().driver_mode, profile, profile_name, model, verified, analog, error, depth_shared, untrusted }
     }
 
     /// Reads the slots once per connect and loads the profile; returns its Normal press points.
@@ -850,6 +852,30 @@ impl Device {
         self.save()
     }
 
+    /// Settles a profile read from the keyboard: `accept` runs it as read; otherwise its remaps,
+    /// mouse buttons and macros give way to the keys themselves, also in its slot.
+    pub fn trust_profile(&mut self, id: u32, accept: bool) -> Result<(), String> {
+        let missing = format!("no profile {id}");
+        let p = self.data_mut()?.profiles.iter_mut().find(|p| p.id == id).ok_or(missing)?;
+        if !p.untrusted {
+            return Ok(());
+        }
+        if !accept {
+            p.data = distrust::restrained(&p.data);
+        }
+        p.untrusted = false;
+        let slot = p.slot;
+        self.save()?;
+        if self.data().loaded == Some(id) {
+            self.restore();
+        }
+        self.sync_engine();
+        if !accept && slot.is_some() && self.control.is_some() {
+            self.write_profile(id)?;
+        }
+        Ok(())
+    }
+
     fn written(&self, results: Vec<(u8, Outcome)>, bindings: Vec<(u8, Outcome)>) -> Written {
         let (unsaved, unsaved_bindings) = self.unsaved();
         Written { results, unsaved, bindings, unsaved_bindings, hypershift: self.hypershift(), scale: self.scale() }
@@ -1063,6 +1089,9 @@ impl Device {
         let thresholds = p.data.normal.iter().map(|(&k, r)| (k, r.thr_low)).collect();
         let mut cfg = engine_config(self.scale(), &thresholds, &self.bindings(), &p.data.hypershift, &p.rapid, &p.snap_tap, engine::repeat_timing());
         cfg.macros = self.data().macros.iter().map(|(&id, m)| (id, m.events.clone())).collect();
+        if p.untrusted {
+            distrust::restrain(&mut cfg);
+        }
         let (profile, gamepad) = (p.id, p.gamepad.clone());
         let request = std::mem::take(&mut self.gamepad_requested);
         if let Some(e) = &self.engine {
@@ -1500,6 +1529,34 @@ mod tests {
         assert_eq!(d.toggle_gamepad().unwrap(), (1, true));
         assert_eq!(d.gamepad_config(), config);
         assert_eq!(settings::lock(&shared).devices["K"].profile(1).unwrap().gamepad, config);
+    }
+
+    #[test]
+    fn a_profile_read_from_the_keyboard_runs_only_once_settled() {
+        const A: u8 = 31;
+        let (fn_id, fn_data) = binding::encode(Action::Key { key: 50, mods: 0x04 }).unwrap();
+        let mut snap = Snapshot::default();
+        snap.normal.insert(A, RawKey { thr_low: 40, thr_high: 0, fn_id, fn_data });
+        let shared: Shared = Default::default();
+        let mut data = DeviceData { pid: 0x0266, loaded: Some(1), ..Default::default() };
+        for id in [1, 2] {
+            data.profiles.push(Profile { id, data: snap.clone(), untrusted: true, ..Default::default() });
+        }
+        settings::lock(&shared).devices.insert("K".into(), data);
+        let mut d = Device::new(shared.clone()).unwrap();
+        d.offline("K");
+
+        d.trust_profile(1, true).unwrap();
+        let accepted = d.data().profile(1).unwrap();
+        assert!(!accepted.untrusted);
+        assert_eq!(accepted.data, snap, "accepted as read");
+
+        d.trust_profile(2, false).unwrap();
+        let reset = d.data().profile(2).unwrap();
+        assert!(!reset.untrusted);
+        assert_eq!(binding::decode(reset.data.normal[&A].fn_id, &reset.data.normal[&A].fn_data), Some(binding::factory(A)));
+        assert_eq!(reset.data.normal[&A].thr_low, 40);
+        assert!(!settings::lock(&shared).devices["K"].profile(2).unwrap().untrusted, "saved");
     }
 
     #[test]

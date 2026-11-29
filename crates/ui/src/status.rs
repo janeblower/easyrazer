@@ -50,6 +50,9 @@ pub fn line(lang: &str, i: &Input) -> (Kind, String) {
         return (Kind::Warn, t("status.notFound"));
     }
     let profile = s.profile_name.as_deref().unwrap_or("?");
+    if s.untrusted {
+        return (Kind::Warn, tf("status.untrusted", &[("profile", profile)]));
+    }
     if s.depth_shared {
         return (Kind::Warn, tf("status.depthShared", &[("model", model)]));
     }
@@ -76,6 +79,7 @@ mod tests {
             analog: None,
             error: None,
             depth_shared: false,
+            untrusted: false,
         }
     }
 
@@ -127,6 +131,15 @@ mod tests {
         let (kind, text) = line("en", &input(Some(&s)));
         assert_eq!(kind, Kind::Warn);
         assert!(text.contains("Kb") && text.contains("depth"));
+    }
+
+    #[test]
+    fn a_profile_read_from_the_keyboard_asks_to_be_settled() {
+        let mut s = status(true, Some("Kb"));
+        s.untrusted = true;
+        let (kind, text) = line("en", &input(Some(&s)));
+        assert_eq!(kind, Kind::Warn);
+        assert!(text.contains("Games"));
     }
 
     #[test]

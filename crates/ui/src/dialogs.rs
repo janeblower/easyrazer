@@ -17,6 +17,8 @@ pub enum Dialog {
     WriteMacros { ids: Vec<u16>, then: Done },
     Move { key: u8, m: Move },
     RemoveProfile(u32),
+    /// Run a profile read from the keyboard as read, remaps and macros included.
+    TrustProfile(u32),
     Forget(String),
     /// Loading another profile or keyboard drops the edits.
     Switch(Box<dyn FnOnce(&mut App) + Send>),
@@ -96,6 +98,16 @@ fn ask(app: &mut App, ctx: &egui::Context, d: Dialog) -> Option<Dialog> {
             match widgets::modal(ctx, "remove", &title, |ui| widgets::para(ui, &text), |ui| yes_no(ui, &yes, &no)) {
                 Answer::Open => return Some(Dialog::RemoveProfile(id)),
                 Answer::Pick(true) => app.profile_op(move |b, kb| b.delete_profile(kb, id)),
+                _ => {}
+            }
+        }
+        Dialog::TrustProfile(id) => {
+            let name = app.profiles.as_ref().and_then(|v| v.profiles.iter().find(|p| p.id == id)).map_or(String::new(), |p| p.name.clone());
+            let title = app.tf("profiles.trust.title", &[("name", &name)]);
+            let (text, yes, no) = (t("profiles.trust.text"), t("profiles.trust.accept"), t("profiles.cancel"));
+            match widgets::modal(ctx, "trust", &title, |ui| widgets::para(ui, &text), |ui| no_yes(ui, &yes, &no)) {
+                Answer::Open => return Some(Dialog::TrustProfile(id)),
+                Answer::Pick(true) => app.profile_op(move |b, kb| b.trust_profile(kb, id, true)),
                 _ => {}
             }
         }

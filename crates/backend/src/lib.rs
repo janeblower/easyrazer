@@ -9,6 +9,7 @@ pub mod api;
 pub mod boards;
 pub mod dev;
 pub mod device;
+mod distrust;
 mod dynamic_lighting;
 pub mod engine;
 pub mod fallback;
