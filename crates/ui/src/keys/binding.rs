@@ -236,7 +236,7 @@ pub fn card(app: &mut App, ui: &mut Ui, title: &str, key: Option<u8>, action: Op
 }
 
 fn app_t(lang: &str, key: &str) -> String {
-    easyrazer_backend::i18n::t(lang, key)
+    easyrazer_api::i18n::t(lang, key)
 }
 
 /// Other keys holding a unique system action, as "Fn+LShift".

@@ -3,9 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use easyrazer_backend::api::{Actuation, ApplyResult, BindResult, WriteResult};
-use easyrazer_backend::device::{Hypershift, HypershiftEdits};
-use easyrazer_backend::settings::{Rapid, SnapTap};
+use easyrazer_api::dto::{Actuation, ApplyResult, BindResult, WriteResult};
+use easyrazer_api::dto::{Hypershift, HypershiftEdits};
+use easyrazer_api::settings::{Rapid, SnapTap};
 use razer_core::binding::{Action, System};
 
 pub type KeyMap<T> = BTreeMap<u8, T>;

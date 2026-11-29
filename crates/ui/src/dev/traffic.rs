@@ -1,7 +1,7 @@
 //! The traffic log: every exchange with the keyboard, filtered, and the one picked in detail.
 
 use easyrazer_api::Api;
-use easyrazer_backend::settings::DevTraffic;
+use easyrazer_api::settings::DevTraffic;
 use egui::{RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 use razer_core::logged::Entry;
@@ -141,7 +141,7 @@ pub fn matches(e: &Entry, show: Show, background: bool, query: &str, name: Optio
 
 /// The time of day on the user's clock, to the millisecond.
 pub fn clock(ms: u64) -> String {
-    let (h, m, s) = easyrazer_backend::sys::local_time(ms).unwrap_or(((ms / 3_600_000 % 24) as u16, (ms / 60_000 % 60) as u16, (ms / 1000 % 60) as u16));
+    let (h, m, s) = easyrazer_sys::local_time(ms).unwrap_or(((ms / 3_600_000 % 24) as u16, (ms / 60_000 % 60) as u16, (ms / 1000 % 60) as u16));
     format!("{h:02}:{m:02}:{s:02}.{:03}", ms % 1000)
 }
 
@@ -166,7 +166,7 @@ fn shown(app: &mut App, ui: &mut Ui) {
     let source = t.frozen.clone().unwrap_or_else(|| app.dev.log.clone());
     let cleared = t.cleared_at;
     let lang = app.lang.clone();
-    let tr = |k: &str| easyrazer_backend::i18n::t(&lang, k);
+    let tr = |k: &str| easyrazer_api::i18n::t(&lang, k);
     let errors = app.dev.log.iter().filter(|e| cleared.is_none_or(|c| e.seq > c) && (t.background || !e.background) && is_error(e)).count();
     let chips = ui.available_width() >= CHIPS_MIN;
     ui.horizontal(|ui| {
@@ -251,7 +251,7 @@ fn cell(e: &Entry, c: Col, name: Option<&str>, color: egui::Color32) -> (String,
 
 fn table(app: &mut App, ui: &mut Ui, rows: &[&Entry], cols: &[Col]) {
     let lang = app.lang.clone();
-    let tr = |k: &str| easyrazer_backend::i18n::t(&lang, k);
+    let tr = |k: &str| easyrazer_api::i18n::t(&lang, k);
     let mono = |s: String, c: egui::Color32| RichText::new(s).monospace().small().color(c);
     let enabled = app.dev.traffic.columns.clone();
     let mut picked = None;
@@ -308,7 +308,7 @@ fn table(app: &mut App, ui: &mut Ui, rows: &[&Entry], cols: &[Col]) {
 
 fn detail(app: &mut App, ui: &mut Ui, e: &Entry) {
     let lang = app.lang.clone();
-    let tr = |k: &str| easyrazer_backend::i18n::t(&lang, k);
+    let tr = |k: &str| easyrazer_api::i18n::t(&lang, k);
     let mut text = Vec::new();
     ui.horizontal(|ui| {
         if ui.small_button("✕").on_hover_text(tr("dev.detail.close")).clicked() {

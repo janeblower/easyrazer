@@ -33,7 +33,7 @@ pub fn newer(candidate: &str, current: &str) -> bool {
 
 /// The tag of the latest release.
 pub fn latest() -> Result<String, String> {
-    let body = crate::sys::download(HOST, PATH, LIMIT).map_err(|e| e.to_string())?;
+    let body = crate::download(HOST, PATH, LIMIT).map_err(|e| e.to_string())?;
     let latest: Latest = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
     if numbers(&latest.tag_name).is_none() {
         return Err(format!("unexpected release tag {}", latest.tag_name));

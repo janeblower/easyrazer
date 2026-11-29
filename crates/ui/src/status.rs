@@ -1,7 +1,7 @@
 //! The status line under the tabs: what the app is doing with which keyboard.
 
-use easyrazer_backend::device::Status;
-use easyrazer_backend::i18n;
+use easyrazer_api::dto::Status;
+use easyrazer_api::i18n;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {

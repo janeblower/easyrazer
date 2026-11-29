@@ -76,7 +76,7 @@ pub fn menu(app: &mut App, ui: &mut Ui) {
                         m.focus = false;
                     }
                     if taken {
-                        resp.show_tooltip_text(easyrazer_backend::i18n::t(&app.lang, "profiles.nameTakenHint"));
+                        resp.show_tooltip_text(easyrazer_api::i18n::t(&app.lang, "profiles.nameTakenHint"));
                     }
                     let m = &mut app.shell.profiles;
                     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -149,7 +149,7 @@ pub fn menu(app: &mut App, ui: &mut Ui) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn actions(app: &mut App, ui: &mut Ui, view: &easyrazer_backend::device::ProfilesView, p: &easyrazer_backend::device::ProfileView, writable: bool, editable: bool, slotted: usize) {
+fn actions(app: &mut App, ui: &mut Ui, view: &easyrazer_api::dto::ProfilesView, p: &easyrazer_api::dto::ProfileView, writable: bool, editable: bool, slotted: usize) {
     egui::Frame::new().fill(theme::KEY).corner_radius(6).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let id = p.id;
@@ -213,7 +213,7 @@ fn actions(app: &mut App, ui: &mut Ui, view: &easyrazer_backend::device::Profile
 }
 
 /// The backend refuses such a rename too; checked here so the field can say why.
-fn name_taken(list: &[easyrazer_backend::device::ProfileView], id: u32, draft: &str) -> bool {
+fn name_taken(list: &[easyrazer_api::dto::ProfileView], id: u32, draft: &str) -> bool {
     let key = draft.trim().to_lowercase();
     list.iter().any(|p| p.id != id && p.name.trim().to_lowercase() == key)
 }
@@ -240,7 +240,7 @@ fn follow_created(app: &mut App, loaded: Option<u32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use easyrazer_backend::device::ProfileView;
+    use easyrazer_api::dto::ProfileView;
 
     #[test]
     fn a_name_is_taken_regardless_of_case_and_spaces() {

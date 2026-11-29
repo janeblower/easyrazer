@@ -6,8 +6,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use easyrazer_backend::api::{self, Link};
-use easyrazer_backend::sys;
+use easyrazer_sys as sys;
+use easyrazer_sys::links::{self, Link};
+
 use serde::{Deserialize, Serialize};
 
 /// A profile file is a few kilobytes.
@@ -174,11 +175,11 @@ pub fn open_link(link: Link) -> Result<(), String> {
 
 fn open_here(target: Target) -> Result<(), String> {
     match target {
-        Target::Repo => api::open_link(Link::Repo),
-        Target::License => api::open_link(Link::License),
-        Target::LatestRelease => api::open_link(Link::LatestRelease),
-        Target::GlCompatibilityPack => api::open_link(Link::GlCompatibilityPack),
-        Target::LightingSettings => api::open_dynamic_lighting_settings(),
+        Target::Repo => links::open_link(Link::Repo),
+        Target::License => links::open_link(Link::License),
+        Target::LatestRelease => links::open_link(Link::LatestRelease),
+        Target::GlCompatibilityPack => links::open_link(Link::GlCompatibilityPack),
+        Target::LightingSettings => links::open_dynamic_lighting_settings(),
     }
 }
 

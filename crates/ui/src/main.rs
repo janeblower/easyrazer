@@ -29,7 +29,7 @@ use easyrazer_api::Api;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use easyrazer_backend::i18n;
+use easyrazer_api::i18n;
 use launch::Mode;
 
 const ICON: &[u8] = include_bytes!("../assets/icon.png");
@@ -40,9 +40,9 @@ fn main() -> eframe::Result {
         Mode::Helper(job) => std::process::exit(helper::run(job)),
         Mode::Window { .. } if launch::high() => {
             // Nothing a Medium process can write may load into the High window.
-            let _ = easyrazer_backend::sys::safe_dll_search();
+            let _ = easyrazer_sys::safe_dll_search();
             // COM would load a class Medium registered in HKCU over the system's.
-            if let Err(e) = easyrazer_backend::sys::refuse_classes(&[easyrazer_backend::sys::TASKBAR_LIST]) {
+            if let Err(e) = easyrazer_sys::refuse_classes(&[easyrazer_sys::TASKBAR_LIST]) {
                 eprintln!("easyrazer: cannot refuse COM classes: {e}");
             }
             window()
@@ -65,7 +65,7 @@ fn launcher(hidden: bool) -> eframe::Result {
             eprintln!("easyrazer: {e}");
             std::process::exit(1);
         }
-        startup_failed(i18n::system_language(&easyrazer_backend::sys::user_locale()), &e);
+        startup_failed(i18n::system_language(&easyrazer_sys::user_locale()), &e);
         std::process::exit(1);
     }
     Ok(())
@@ -78,7 +78,7 @@ fn window() -> eframe::Result {
     let (service, events) = match service::connect() {
         Ok(connected) => connected,
         Err(e) => {
-            startup_failed(i18n::system_language(&easyrazer_backend::sys::user_locale()), &e);
+            startup_failed(i18n::system_language(&easyrazer_sys::user_locale()), &e);
             std::process::exit(1);
         }
     };
@@ -126,7 +126,7 @@ fn window() -> eframe::Result {
 
 fn not_installed() -> ! {
     use rfd::{MessageButtons, MessageDialog, MessageLevel};
-    let lang = i18n::system_language(&easyrazer_backend::sys::user_locale());
+    let lang = i18n::system_language(&easyrazer_sys::user_locale());
     let text = i18n::t(lang, "startup.notInstalled");
     MessageDialog::new().set_level(MessageLevel::Error).set_title("EasyRazer").set_description(text).set_buttons(MessageButtons::Ok).show();
     std::process::exit(1)
@@ -134,7 +134,7 @@ fn not_installed() -> ! {
 
 /// Built without a console, the exe would otherwise end without a word.
 fn startup_failed(lang: &str, error: &str) {
-    use easyrazer_backend::api::Link;
+    use easyrazer_sys::links::Link;
     use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
     let mut text = i18n::tf(lang, "startup.failed", &[("error", error)]);
     // Windows on ARM has OpenGL only through a Store package.

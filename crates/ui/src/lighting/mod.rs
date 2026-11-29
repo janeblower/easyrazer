@@ -7,8 +7,8 @@ use easyrazer_api::Api;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use easyrazer_backend::api::{self, KeyView};
-use easyrazer_backend::device::LightingState;
+use easyrazer_api::layout::{self, KeyView};
+use easyrazer_api::dto::LightingState;
 use egui::{Color32, RichText, Stroke, Ui};
 use razer_core::lighting::{EffectInfo, Look, Rgb};
 
@@ -176,7 +176,7 @@ fn preview(app: &mut App) {
 fn load(app: &mut App) {
     let Some(id) = app.keyboard.clone() else { return };
     if app.lighting.layout.is_empty() {
-        app.lighting.layout = api::lighting_layout();
+        app.lighting.layout = layout::lighting_layout();
     }
     let worker_id = id.clone();
     app.jobs.run(move |b| b.lighting_state(worker_id.clone()), move |app, r: Result<LightingState, String>| match r {
@@ -221,7 +221,7 @@ fn open_settings(app: &mut App) {
 /// Names the description adds later show as they are until translated.
 fn label(lang: &str, section: &str, name: &str) -> String {
     let key = format!("lighting.{section}.{name}");
-    let t = easyrazer_backend::i18n::t(lang, &key);
+    let t = easyrazer_api::i18n::t(lang, &key);
     if t == key { name.to_string() } else { t }
 }
 
@@ -364,7 +364,7 @@ fn field(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
 fn controls(app: &mut App, ui: &mut Ui) {
     let Some(c) = app.lighting.controls.clone() else { return };
     let lang = app.lang.clone();
-    let t = |k: &str| easyrazer_backend::i18n::t(&lang, k);
+    let t = |k: &str| easyrazer_api::i18n::t(&lang, k);
     let types = app.lighting.groups.iter().find(|g| g.group == c.group).map(|g| g.types.clone()).unwrap_or_default();
     let cands = model::candidates(&app.lighting.groups, &c);
     let slots = cands.iter().map(|(e, _)| e.colors).max().unwrap_or(0);
@@ -452,7 +452,7 @@ fn controls(app: &mut App, ui: &mut Ui) {
 
 fn custom(app: &mut App, ui: &mut Ui, next: &mut Controls) {
     let lang = app.lang.clone();
-    let t = |k: &str| easyrazer_backend::i18n::t(&lang, k);
+    let t = |k: &str| easyrazer_api::i18n::t(&lang, k);
     let props = map::Props { colors: Some(next.paint.clone()), fit: true, ..Default::default() };
     let layout = std::mem::take(&mut app.lighting.layout);
     let mut selection = std::mem::take(&mut app.lighting.selection);
@@ -473,7 +473,7 @@ fn custom(app: &mut App, ui: &mut Ui, next: &mut Controls) {
         if widgets::button(ui, t("common.clearSelection"), count > 0).clicked() {
             selection.clear();
         }
-        let hint = if count > 0 { easyrazer_backend::i18n::tf(&lang, "common.selected", &[("n", &count.to_string())]) } else { t("common.selectHint") };
+        let hint = if count > 0 { easyrazer_api::i18n::tf(&lang, "common.selected", &[("n", &count.to_string())]) } else { t("common.selectHint") };
         ui.label(RichText::new(hint).color(theme::MUTED));
     });
     ui.label(RichText::new(t("lighting.customWarning")).color(theme::WARN));

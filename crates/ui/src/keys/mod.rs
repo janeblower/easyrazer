@@ -10,7 +10,7 @@ mod nav;
 mod slider;
 pub mod snap;
 
-use easyrazer_backend::api::KeyView;
+use easyrazer_api::layout::KeyView;
 use egui::Ui;
 use razer_core::binding::System;
 

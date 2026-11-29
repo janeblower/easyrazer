@@ -1,8 +1,8 @@
 //! The press point and Rapid Trigger of the selected keys, with the switch drawn between them.
 
-use easyrazer_backend::settings::Rapid;
+use easyrazer_api::settings::Rapid;
 use egui::{Color32, RichText, Shape, Stroke, Ui, vec2};
-use easyrazer_backend::device::AnalogInfo;
+use easyrazer_api::dto::AnalogInfo;
 
 use super::model::{KeyEdits, RapidMode, common};
 use super::slider::{self, Slider};

@@ -6,9 +6,9 @@ mod traffic;
 use easyrazer_api::Api;
 use std::collections::{BTreeMap, BTreeSet};
 
-use easyrazer_backend::api;
-use easyrazer_backend::dev::{DevKey, DeviceInfo};
-use easyrazer_backend::settings::{DevPanel, DevWindow, Dock};
+use easyrazer_api::layout;
+use easyrazer_api::dto::{DevKey, DeviceInfo};
+use easyrazer_api::settings::{DevPanel, DevWindow, Dock};
 use egui::{RichText, Stroke, Ui};
 use razer_core::logged::Entry;
 
@@ -107,7 +107,7 @@ pub fn on_log(app: &mut App, id: String, entry: Entry) {
 /// Settings changed elsewhere: the registry is read on the first turn into developer mode.
 pub fn on_settings(app: &mut App) {
     if mode(app) && app.dev.registry.is_empty() {
-        app.dev.registry = api::dev_commands();
+        app.dev.registry = layout::dev_commands();
         if let Some(s) = app.settings_view.clone() {
             app.dev.console.restore(s.dev_recent);
             if let Some(v) = &s.dev_traffic {

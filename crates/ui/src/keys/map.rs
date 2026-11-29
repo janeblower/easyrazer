@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use easyrazer_backend::api::KeyView;
+use easyrazer_api::layout::KeyView;
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use razer_core::binding::System;
 use razer_core::layout::{LayoutKey, Shape};

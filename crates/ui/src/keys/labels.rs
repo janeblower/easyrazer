@@ -1,6 +1,6 @@
 //! Short texts for bindings, as the key caps show them.
 
-use easyrazer_backend::api::KeyView;
+use easyrazer_api::layout::KeyView;
 use razer_core::binding::Action;
 
 use crate::app::App;

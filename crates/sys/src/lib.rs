@@ -1,17 +1,24 @@
-//! Safe wrappers over the Win32 calls the app makes; the only module allowed to use `unsafe`.
+//! Safe wrappers over the Win32 calls the app makes, and the small system-facing helpers
+//! built on them. The only crate of the app allowed to use `unsafe`.
 
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
+
+pub mod autostart;
 mod cert;
 mod classes;
 mod file;
 mod focus;
 mod handle;
 mod input;
+pub mod links;
 mod locale;
 mod lowered;
 mod notify;
 mod sched;
 mod web;
 mod wheel;
+pub mod updates;
 mod window;
 
 pub use cert::*;

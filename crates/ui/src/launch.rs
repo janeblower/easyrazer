@@ -1,7 +1,8 @@
 //! What a start of `easyrazer.exe` is for. The shortcut starts the launcher: it asks the service to open the window at High in this session and exits.
 
 use easyrazer_api::{Api, Client, Options, PIPE_NAME, Role, Trust};
-use easyrazer_backend::{autostart, sys};
+use easyrazer_sys as sys;
+use easyrazer_sys::autostart;
 
 use crate::helper::Job;
 use crate::text::VERSION;

@@ -3,10 +3,10 @@
 
 use easyrazer_api::Api;
 use crate::service::Service;
-use easyrazer_backend::api::{Actuation, Edits, ImportView, WriteResult};
-use easyrazer_backend::boards::DeviceEntry;
-use easyrazer_backend::device::{MacroState, ProfilesView, Status};
-use easyrazer_backend::gamepad;
+use easyrazer_api::dto::{Actuation, Edits, ImportView, WriteResult};
+use easyrazer_api::dto::DeviceEntry;
+use easyrazer_api::dto::{MacroState, ProfilesView, Status};
+use easyrazer_api::gamepad;
 use razer_core::binding::Action;
 
 use crate::app::App;
@@ -94,7 +94,7 @@ impl App {
             && self.layout_model.as_ref() != Some(model)
         {
             self.layout_model = Some(model.clone());
-            self.layout = easyrazer_backend::api::layout(Some(model));
+            self.layout = easyrazer_api::layout::layout(Some(model));
         }
         if !s.device {
             self.progress = None;
@@ -434,8 +434,8 @@ impl App {
                         }
                         let lang = app.lang.clone();
                         let bad = app.keys.take_written(w, sent, |mm| match mm {
-                            Some(v) => easyrazer_backend::i18n::tf(&lang, "actuation.unconfirmed", &[("v", &format!("{v:.1}"))]),
-                            None => easyrazer_backend::i18n::t(&lang, "bindings.unconfirmed"),
+                            Some(v) => easyrazer_api::i18n::tf(&lang, "actuation.unconfirmed", &[("v", &format!("{v:.1}"))]),
+                            None => easyrazer_api::i18n::t(&lang, "bindings.unconfirmed"),
                         });
                         app.message = if bad > 0 {
                             app.tf("actuation.failed", &[("n", &bad.to_string())])

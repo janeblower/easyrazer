@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use easyrazer_backend::gamepad::{ANALOG_CONTROLS, Config};
+use easyrazer_api::gamepad::{ANALOG_CONTROLS, Config};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2, pos2, vec2};
 
 use super::shape;

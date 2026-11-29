@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use easyrazer_api::Api;
 use easyrazer_api::dto::KeyPath;
-use easyrazer_backend::api::AppSettings;
-use easyrazer_backend::i18n;
+use easyrazer_api::dto::AppSettings;
+use easyrazer_api::i18n;
 use egui::{RichText, Stroke, Ui};
 
 use crate::app::{App, Tab};
