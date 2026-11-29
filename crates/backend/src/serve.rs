@@ -22,6 +22,7 @@ type SeesInput = Box<dyn Fn(&Peer) -> bool + Send + Sync>;
 pub struct Shell {
     pub open_window: Box<OpenWindow>,
     pub ensure_tray: Box<EnsureTray>,
+    pub tray_quit: Box<EnsureTray>,
     pub helper: Box<OnHelper>,
     pub gone: Box<dyn Fn(&Peer) + Send + Sync>,
 }
@@ -119,6 +120,13 @@ impl Handler for Service {
     fn ensure_tray(&self, peer: &Peer) -> R<()> {
         match &self.shell {
             Some(shell) => (shell.ensure_tray)(peer),
+            None => Err("no service to start the tray".into()),
+        }
+    }
+
+    fn tray_quit(&self, peer: &Peer) -> R<()> {
+        match &self.shell {
+            Some(shell) => (shell.tray_quit)(peer),
             None => Err("no service to start the tray".into()),
         }
     }

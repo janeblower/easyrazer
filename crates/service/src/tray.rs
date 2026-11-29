@@ -16,10 +16,12 @@ use crate::sys::{self, Child};
 use easyrazer_api::dto::UnitInfo;
 use easyrazer_api::{Helper, Peer, Role, Server, TrayCmd};
 use easyrazer_backend::Backend;
+use easyrazer_backend::fallback::{Held, releases_only};
 use easyrazer_backend::{engine, wheel};
 use razer_core::rapid::Output;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -37,6 +39,12 @@ const NOTCHES_PER_SECOND: f64 = 200.0;
 
 /// How often the secure desktop is looked for, while keys go through the helper.
 const WATCH: Duration = Duration::from_millis(250);
+
+/// A helper that died is started again after this, then after twice as long each time it
+/// dies young, up to the longest; one that lived `STABLE` starts over.
+const RESTART_FIRST: Duration = Duration::from_secs(1);
+const RESTART_LONGEST: Duration = Duration::from_secs(60);
+const STABLE: Duration = Duration::from_secs(300);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -79,11 +87,62 @@ impl Bucket {
     }
 }
 
+/// How long to wait before starting a helper that died again.
+#[derive(Debug, Default, Clone, Copy)]
+struct Backoff {
+    delay: Duration,
+}
+
+impl Backoff {
+    /// The wait after a helper that lived `lived`.
+    fn after(&mut self, lived: Duration) -> Duration {
+        self.delay = if lived >= STABLE || self.delay.is_zero() {
+            RESTART_FIRST
+        } else {
+            (self.delay * 2).min(RESTART_LONGEST)
+        };
+        self.delay
+    }
+}
+
+/// What the helpers type down, so that nothing stays pressed when the typing moves on.
+#[derive(Default)]
+struct Typing {
+    /// The presses handed to the console's helper and not released since.
+    held: Held,
+    /// Releases for presses whose helper died, for the next one to type first: Windows does not
+    /// release what a process injected when the process ends.
+    pending: Vec<Output>,
+}
+
+impl Typing {
+    /// The typing leaves its helper: what it holds comes up through `reach`, which says whether
+    /// the old helper took it, or else through the next helper.
+    fn leave(&mut self, reach: impl FnOnce(&[Output]) -> bool) {
+        let releases = self.held.release();
+        if !releases.is_empty() && !reach(&releases) {
+            self.pending.extend(releases);
+        }
+    }
+
+    /// The releases a new helper types first, if `reach` says it took them.
+    fn flush(&mut self, reach: impl FnOnce(&[Output]) -> bool) {
+        if !self.pending.is_empty() && reach(&self.pending) {
+            self.pending.clear();
+        }
+    }
+}
+
 /// The helper the service started in a session.
 #[derive(Default)]
 struct Slot {
     child: Option<Child>,
     started: Option<Instant>,
+    /// The user ended it with Quit: it stays ended until asked for again.
+    intentional: bool,
+    backoff: Backoff,
+    /// When the dead helper is due to be started again.
+    restart_at: Option<Instant>,
 }
 
 impl Slot {
@@ -125,7 +184,11 @@ pub struct Trays {
     /// The helper that was last given the wheel units: the console's, once it has reported.
     told: Mutex<Option<u32>>,
     units: Mutex<Vec<UnitInfo>>,
-    notches: Mutex<Bucket>,
+    /// Per session, so a helper in one cannot use up the notches of another.
+    notches: Mutex<HashMap<u32, Bucket>>,
+    typing: Mutex<Typing>,
+    /// The service is stopping: helpers that end are not started again.
+    stopping: AtomicBool,
     /// What `Backend::set_input_blocked` was last given.
     blocked: Mutex<bool>,
     server: OnceLock<Weak<Server>>,
@@ -133,7 +196,8 @@ pub struct Trays {
 
 impl Trays {
     /// The helper is the program next to `service_exe`, which only administrators can replace;
-    /// that is checked here, and helpers still running from an earlier service are taken over.
+    /// that is checked here, and helpers still running from an earlier service are ended: the new
+    /// service starts its own, which it knows to be the program it started.
     pub fn new(service_exe: &Path, backend: Arc<Backend>, desktop: Arc<Desktop>) -> Arc<Self> {
         let exe = service_exe
             .parent()
@@ -154,7 +218,9 @@ impl Trays {
             reports: Mutex::default(),
             told: Mutex::default(),
             units: Mutex::default(),
-            notches: Mutex::new(Bucket::new(Instant::now())),
+            notches: Mutex::default(),
+            typing: Mutex::default(),
+            stopping: AtomicBool::new(false),
             // Typing waits for the console's helper.
             blocked: Mutex::new(true),
             server: OnceLock::new(),
@@ -185,6 +251,7 @@ impl Trays {
                 if lock(&trays.told).is_some() && trays.backend.driver_mode() {
                     trays.apply();
                 }
+                trays.supervise();
                 drop(trays);
                 std::thread::sleep(WATCH);
             }
@@ -196,7 +263,6 @@ impl Trays {
         let Ok(sessions) = sys::sessions() else {
             return;
         };
-        let mut slots = lock(&self.slots);
         for session in sessions.into_iter().filter(|&s| s != 0) {
             let Ok(processes) = sys::session_processes(session) else {
                 continue;
@@ -205,9 +271,12 @@ impl Trays {
                 p.name.eq_ignore_ascii_case(TRAY_EXE)
                     && sys::process_path(p.pid).is_ok_and(|path| same_file(&path, exe))
             });
-            if let Some(child) = found.and_then(|p| Child::adopt(p.pid).ok()) {
-                info!("found the tray of session {session} (pid {})", child.pid);
-                slots.entry(session).or_default().child = Some(child);
+            // Any user may have started it by hand, and could have got into it since.
+            if let Some(p) = found {
+                match sys::kill_process(p.pid) {
+                    Ok(()) => info!("ended the tray of session {session} (pid {})", p.pid),
+                    Err(e) => error!("cannot end the tray of session {session}: {e}"),
+                }
             }
         }
     }
@@ -224,7 +293,7 @@ impl Trays {
         let token =
             sys::user_token(session).map_err(|e| format!("no user in session {session}: {e}"))?;
         allowed(peer, &sys::token_user(&token).map_err(|e| e.to_string())?)?;
-        self.start(session, &token)
+        self.start(session, &token, true)
     }
 
     /// Starts the helper of the user logged on in `session`, if the user wants one.
@@ -239,7 +308,7 @@ impl Trays {
                 if !self.backend.tray_info(&sid).tray_autostart {
                     return Ok(());
                 }
-                self.start(session, &token)
+                self.start(session, &token, true)
             });
         if let Err(e) = started {
             info!("no tray helper for session {session}: {e}");
@@ -259,7 +328,14 @@ impl Trays {
         }
     }
 
-    fn start(&self, session: u32, token: &std::os::windows::io::OwnedHandle) -> Result<(), String> {
+    /// `asked`: a client or a logon wants the helper, so it may start after a Quit and is not
+    /// started twice in a row; otherwise it is the restart of one that died.
+    fn start(
+        &self,
+        session: u32,
+        token: &std::os::windows::io::OwnedHandle,
+        asked: bool,
+    ) -> Result<(), String> {
         let exe = self
             .exe
             .as_ref()
@@ -274,18 +350,79 @@ impl Trays {
                 return Ok(());
             }
             let now = Instant::now();
-            if slot
-                .started
-                .is_some_and(|at| now.duration_since(at) < START_EVERY)
+            if asked
+                && slot
+                    .started
+                    .is_some_and(|at| now.duration_since(at) < START_EVERY)
             {
                 return Err("a helper was just started".into());
             }
+            if asked {
+                slot.intentional = false;
+            }
             slot.started = Some(now);
+            slot.restart_at = None;
         }
         let command = format!("\"{}\" {RUN}", exe.display());
         let child = spawn_in(exe, token, None, &command)?;
         info!("started the tray of session {session} (pid {})", child.pid);
         lock(&self.slots).entry(session).or_default().child = Some(child);
+        Ok(())
+    }
+
+    /// Starts again a helper that died, unless its user ended it, as long as the session has a
+    /// user; each death makes the wait longer.
+    fn supervise(&self) {
+        if self.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        let now = Instant::now();
+        let due: Vec<u32> = {
+            let mut slots = lock(&self.slots);
+            let mut due = Vec::new();
+            for (&session, slot) in slots.iter_mut() {
+                let Some(child) = &slot.child else { continue };
+                if child.alive() {
+                    continue;
+                }
+                if slot.intentional {
+                    slot.child = None;
+                    continue;
+                }
+                let lived = slot
+                    .started
+                    .map_or(Duration::ZERO, |at| now.duration_since(at));
+                let at = *slot
+                    .restart_at
+                    .get_or_insert_with(|| now + slot.backoff.after(lived));
+                if now >= at {
+                    due.push(session);
+                }
+            }
+            due
+        };
+        for session in due {
+            match sys::user_token(session) {
+                Ok(token) => {
+                    if let Err(e) = self.start(session, &token, false) {
+                        info!("cannot start the tray of session {session} again: {e}");
+                    }
+                }
+                Err(_) => {
+                    lock(&self.slots).remove(&session);
+                }
+            }
+        }
+    }
+
+    /// The helper ends on purpose: `peer` must be the one the service started.
+    pub fn quit(&self, peer: &Peer) -> Result<(), String> {
+        if !is_helper(peer, self.child(peer.session)) {
+            return Err(easyrazer_api::ACCESS_DENIED.into());
+        }
+        if let Some(slot) = lock(&self.slots).get_mut(&peer.session) {
+            slot.intentional = true;
+        }
         Ok(())
     }
 
@@ -297,6 +434,7 @@ impl Trays {
         if let Some(Some(pid)) = pid {
             lock(&self.reports).remove(&pid);
         }
+        lock(&self.notches).remove(&session);
         self.refresh();
     }
 
@@ -313,15 +451,21 @@ impl Trays {
                 self.report(peer.pid, |r| r.repeat = Some((delay.min(3), speed.min(31))));
             }
             Helper::Wheel { unit, notches } => {
-                if console && notches != 0 && self.notches_allowed(notches) {
+                // However many it claims, a report carries so many, and that is what is counted.
+                let notches = notches.clamp(-(wheel::MAX_NOTCHES as i8), wheel::MAX_NOTCHES as i8);
+                if console && notches != 0 && self.notches_allowed(peer.session, notches) {
                     wheel::volume(unit, i16::from(notches));
                 }
             }
         }
     }
 
-    fn notches_allowed(&self, notches: i8) -> bool {
-        lock(&self.notches).take(u32::from(notches.unsigned_abs()), Instant::now())
+    fn notches_allowed(&self, session: u32, notches: i8) -> bool {
+        let now = Instant::now();
+        lock(&self.notches)
+            .entry(session)
+            .or_insert_with(|| Bucket::new(now))
+            .take(u32::from(notches.unsigned_abs()), now)
     }
 
     fn report(&self, pid: u32, update: impl FnOnce(&mut Report)) {
@@ -358,14 +502,49 @@ impl Trays {
     pub fn refresh(&self) {
         let helper = self.console_helper();
         let pid = helper.map(|(pid, _)| pid);
-        let changed = std::mem::replace(&mut *lock(&self.told), pid) != pid;
-        if changed && let Some((_, report)) = helper {
-            if let Some((delay, speed)) = report.repeat {
-                engine::set_repeat(u32::from(delay), u32::from(speed));
+        let old = std::mem::replace(&mut *lock(&self.told), pid);
+        // The user's own key repeat, as the current helper last said; none without one.
+        engine::set_repeat(
+            helper
+                .and_then(|(_, report)| report.repeat)
+                .map(|(delay, speed)| (u32::from(delay), u32::from(speed))),
+        );
+        if old != pid {
+            self.hand_over(old);
+            if pid.is_some() {
+                self.send_units();
             }
-            self.send_units();
+        }
+        if let Some(pid) = pid {
+            self.flush(pid);
         }
         self.apply();
+    }
+
+    /// The typing goes to another helper or none: what the old one holds down comes up first, by
+    /// it if it is still there, else by the next.
+    fn hand_over(&self, old: Option<u32>) {
+        lock(&self.typing).leave(|releases| {
+            old.is_some_and(|old| self.tell_pid(old, None, TrayCmd::Keys(releases.to_vec())) > 0)
+        });
+    }
+
+    /// Types the releases waiting for a helper through `pid`.
+    fn flush(&self, pid: u32) {
+        let session = sys::console_session();
+        lock(&self.typing)
+            .flush(|releases| self.tell_pid(pid, session, TrayCmd::Keys(releases.to_vec())) > 0);
+    }
+
+    /// Queues `cmd` for the helper `pid`, in `session` if one is named; how many it reached.
+    fn tell_pid(&self, pid: u32, session: Option<u32>, cmd: TrayCmd) -> usize {
+        let Some(server) = self.server() else {
+            return 0;
+        };
+        server.tell(|peer| {
+            let here = session.is_none_or(|s| s == peer.session);
+            (peer.role == Role::Tray && peer.pid == pid && here).then(|| cmd.clone())
+        })
     }
 
     /// Gives the engine the helper's word on the focused window, over the secure desktop's own.
@@ -400,20 +579,29 @@ impl Trays {
         }
     }
 
-    /// Types `out` through the console's helper.
+    /// Types `out` through the console's helper. Over the secure desktop only releases go: the
+    /// presses would be lost there, or land in a window the user did not choose.
     fn keys(&self, out: &[Output]) {
         let Some(pid) = *lock(&self.told) else { return };
-        let console = sys::console_session();
-        if let Some(server) = self.server() {
-            server.tell(|peer| {
-                (peer.pid == pid && Some(peer.session) == console)
-                    .then(|| TrayCmd::Keys(out.to_vec()))
-            });
+        let presses = out.iter().any(|o| releases_only(&[*o]).is_empty());
+        let out = if presses && self.desktop.secure() {
+            releases_only(out)
+        } else {
+            out.to_vec()
+        };
+        if out.is_empty() {
+            return;
+        }
+        let mut typing = lock(&self.typing);
+        let session = sys::console_session();
+        if self.tell_pid(pid, session, TrayCmd::Keys(out.clone())) > 0 {
+            typing.held.track(&out);
         }
     }
 
     /// The service stops: so do the helpers.
     pub fn quit_all(&self) {
+        self.stopping.store(true, Ordering::Release);
         if let Some(server) = self.server() {
             server.tell(|peer| (peer.role == Role::Tray).then_some(TrayCmd::Quit));
         }
@@ -495,6 +683,66 @@ mod tests {
             "the bucket never holds more than a second's worth"
         );
         assert!(bucket.take(200, much_later));
+    }
+
+    fn key(key: u8, down: bool) -> Output {
+        Output::Key { key, down }
+    }
+
+    #[test]
+    fn a_helper_that_is_still_there_releases_what_it_holds() {
+        let mut typing = Typing::default();
+        typing
+            .held
+            .track(&[key(31, true), key(32, true), key(32, false)]);
+        let mut sent = Vec::new();
+        typing.leave(|releases| {
+            sent.extend_from_slice(releases);
+            true
+        });
+        assert_eq!(sent, [key(31, false)]);
+        assert!(typing.pending.is_empty());
+        assert!(typing.held.is_empty());
+    }
+
+    #[test]
+    fn a_dead_helpers_keys_come_up_through_the_next_one_first() {
+        let mut typing = Typing::default();
+        typing.held.track(&[key(31, true)]);
+        typing.leave(|_| false);
+        assert_eq!(typing.pending, [key(31, false)]);
+        // The next helper is not reached yet: the releases wait.
+        typing.flush(|_| false);
+        assert_eq!(typing.pending, [key(31, false)]);
+        let mut sent = Vec::new();
+        typing.flush(|releases| {
+            sent.extend_from_slice(releases);
+            true
+        });
+        assert_eq!(sent, [key(31, false)]);
+        assert!(typing.pending.is_empty());
+        typing.flush(|_| panic!("nothing waits"));
+    }
+
+    #[test]
+    fn nothing_held_nothing_sent() {
+        let mut typing = Typing::default();
+        typing.leave(|_| panic!("nothing is held"));
+        assert!(typing.pending.is_empty());
+    }
+
+    #[test]
+    fn a_helper_that_dies_young_is_started_later_each_time() {
+        let mut backoff = Backoff::default();
+        let young = Duration::from_secs(2);
+        let waits: Vec<_> = (0..9).map(|_| backoff.after(young).as_secs()).collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!(
+            backoff.after(Duration::from_secs(301)),
+            RESTART_FIRST,
+            "it lived"
+        );
+        assert_eq!(backoff.after(young).as_secs(), 2);
     }
 
     #[test]

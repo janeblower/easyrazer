@@ -16,7 +16,10 @@ pub enum Ui {
     Info(TrayInfo),
     /// The item flipped; the service is told.
     Autostart,
+    /// The service ended or asks the helper to end.
     Quit,
+    /// The user picked Quit.
+    Leave,
 }
 
 pub struct Link {
@@ -96,6 +99,11 @@ impl Link {
             TrayCmd::WheelUnits(list) => wheel::watch(units(&list)),
             TrayCmd::Quit => self.send(Ui::Quit),
         }
+    }
+
+    /// Tells the service the end is on purpose, so it does not start the helper again.
+    pub fn leave(&self) {
+        let _ = self.client.tray_quit();
     }
 
     fn refresh(&self) {

@@ -29,6 +29,9 @@ api! {
     medium fn open_window() -> WindowOpened;
     /// Starts the tray helper in the asking client's own session unless one runs there.
     medium fn ensure_tray() -> ();
+    /// The tray helper ends because its user picked Quit, so the service does not start it again
+    /// until it is asked to. Only the helper the service started is heard.
+    medium fn tray_quit() -> ();
 
     /// The keyboard `id`, or the idle status of none.
     high fn status(id: Option<String>) -> Status;
@@ -234,6 +237,7 @@ mod tests {
             set_tray_autostart { on: false },
             open_window {},
             ensure_tray {},
+            tray_quit {},
             status { id: Some(id()) },
             status { id: None },
             devices {},
@@ -426,7 +430,8 @@ mod tests {
                 "tray_info",
                 "set_tray_autostart",
                 "open_window",
-                "ensure_tray"
+                "ensure_tray",
+                "tray_quit"
             ]
         );
         for req in samples() {

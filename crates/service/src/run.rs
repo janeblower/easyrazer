@@ -117,7 +117,13 @@ fn park(backend: &Backend, parked: Option<bool>) {
 /// tray helper's reports.
 fn shell(launcher: &Arc<Launcher>, trays: Option<Arc<Trays>>) -> Shell {
     let opens = launcher.clone();
-    let (opened, ensure, helper, gone) = (trays.clone(), trays.clone(), trays.clone(), trays);
+    let (opened, ensure, quit, helper, gone) = (
+        trays.clone(),
+        trays.clone(),
+        trays.clone(),
+        trays.clone(),
+        trays,
+    );
     Shell {
         open_window: Box::new(move |peer| {
             let window = opens.open_window(peer).inspect_err(|e| {
@@ -139,6 +145,10 @@ fn shell(launcher: &Arc<Launcher>, trays: Option<Arc<Trays>>) -> Shell {
                     peer.pid, peer.session
                 );
             }),
+            None => Err("no tray helper in a console run".into()),
+        }),
+        tray_quit: Box::new(move |peer| match &quit {
+            Some(trays) => trays.quit(peer),
             None => Err("no tray helper in a console run".into()),
         }),
         helper: Box::new(move |peer, msg| {

@@ -103,7 +103,7 @@ fn serve() -> Result<(), String> {
         move |action| {
             link.act(action);
             if action == Action::Quit {
-                let _ = ui.send(Ui::Quit);
+                let _ = ui.send(Ui::Leave);
             }
             sys::wake(thread);
         }
@@ -123,6 +123,10 @@ fn serve() -> Result<(), String> {
                 }
                 Ui::Autostart => link.set_autostart(tray.autostart()),
                 Ui::Quit => win::quit_thread(thread),
+                Ui::Leave => {
+                    link.leave();
+                    win::quit_thread(thread);
+                }
             }
         }
     });

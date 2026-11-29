@@ -25,7 +25,7 @@ use windows_sys::Win32::System::RemoteDesktop::{
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetProcessTimes,
-    OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE,
+    OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
     PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW, STARTUPINFOW, WaitForSingleObject,
 };
@@ -361,6 +361,21 @@ pub fn process_path(pid: u32) -> io::Result<PathBuf> {
         )
     })?;
     Ok(PathBuf::from(OsString::from_wide(&buffer[..size as usize])))
+}
+
+/// Ends process `pid` and waits up to 2 s for it to be gone.
+pub fn kill_process(pid: u32) -> io::Result<()> {
+    // SAFETY: opens for ending and waiting only; the handle is owned below.
+    let process = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
+    if process.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let process = owned(process);
+    // SAFETY: the handle is open.
+    check(unsafe { TerminateProcess(process.as_raw_handle(), 1) })?;
+    // SAFETY: the handle is open; a timeout only leaves the process dying.
+    unsafe { WaitForSingleObject(process.as_raw_handle(), 2000) };
+    Ok(())
 }
 
 #[cfg(test)]

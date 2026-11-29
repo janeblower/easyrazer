@@ -367,8 +367,9 @@ pub fn sleep() {
 /// has none of its own that means anything.
 static REPEAT: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 
-pub fn set_repeat(delay: u32, speed: u32) {
-    *REPEAT.lock().unwrap_or_else(|e| e.into_inner()) = Some((delay, speed));
+/// `None` goes back to this process's own setting.
+pub fn set_repeat(setting: Option<(u32, u32)>) {
+    *REPEAT.lock().unwrap_or_else(|e| e.into_inner()) = setting;
 }
 
 /// Windows' own key repeat, which injected keys do not get.

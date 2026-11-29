@@ -29,6 +29,34 @@ pub fn relay_to(relay: impl Fn(&[Output]) + Send + Sync + 'static) {
     *RELAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(relay));
 }
 
+/// The key and mouse button presses handed to whoever types, and not released since.
+#[derive(Default)]
+pub struct Held(Vec<Output>);
+
+impl Held {
+    /// Notes what `out` presses and releases.
+    pub fn track(&mut self, out: &[Output]) {
+        crate::hidout::track(&mut self.0, out);
+    }
+
+    /// The releases of everything held, which is then held no more.
+    pub fn release(&mut self) -> Vec<Output> {
+        crate::hidout::released(&std::mem::take(&mut self.0))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// What of `out` still makes sense where nothing may be typed: only the releases.
+pub fn releases_only(out: &[Output]) -> Vec<Output> {
+    out.iter()
+        .copied()
+        .filter(|o| matches!(o, Output::Key { down: false, .. } | Output::Mouse { down: false, .. }))
+        .collect()
+}
+
 /// Types `out` where the engine has no virtual keyboard: here, or through the relay.
 pub(crate) fn send_input(out: &[Output]) {
     let relay = RELAY.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -221,6 +249,28 @@ mod tests {
         let typed = Mutex::new(Vec::new());
         send_via(None, &out, |out| typed.lock().unwrap().extend_from_slice(out));
         assert_eq!(*typed.lock().unwrap(), out);
+    }
+
+    #[test]
+    fn held_keys_are_released_once_and_only_those() {
+        let mut held = Held::default();
+        let key = |key, down| Output::Key { key, down };
+        held.track(&[key(31, true), key(32, true), key(31, false), Output::Media(Media::Mute)]);
+        assert_eq!(held.release(), [key(32, false)]);
+        assert!(held.is_empty());
+        assert!(held.release().is_empty());
+    }
+
+    #[test]
+    fn only_releases_survive_where_nothing_may_be_typed() {
+        let out = [
+            Output::Key { key: 31, down: true },
+            Output::Key { key: 30, down: false },
+            Output::Mouse { button: Mouse::Left, down: true },
+            Output::Mouse { button: Mouse::Left, down: false },
+            Output::Media(Media::Mute),
+        ];
+        assert_eq!(releases_only(&out), [out[1], out[3]]);
     }
 
     #[test]
