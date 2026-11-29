@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::AssertUnwindSafe;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -34,8 +34,11 @@ pub struct Backend {
     /// Lets the watcher connect; taken once the window listens to the read progress.
     window_ready: Mutex<Option<Sender<()>>>,
     ready: Mutex<Option<Receiver<()>>>,
-    events: Sender<Event>,
+    events: SyncSender<Event>,
 }
+
+/// Events the backend keeps for a reader that falls behind; later ones are dropped.
+const EVENTS: usize = 4096;
 
 /// A command that panicked mid-way leaves the device in a usable state, so poisoning is ignored.
 pub fn lock(d: &Mutex<Device>) -> MutexGuard<'_, Device> {
@@ -127,7 +130,7 @@ pub fn gamepad_driver_update() -> Result<Option<String>, String> {
 
 impl Backend {
     pub fn new() -> Result<(Arc<Self>, Receiver<Event>), String> {
-        let (events, rx) = mpsc::channel();
+        let (events, rx) = mpsc::sync_channel(EVENTS);
         let (ready_tx, ready) = mpsc::channel();
         let settings = settings::load();
         wheel::set_enabled(settings.wheel_volume);
@@ -250,7 +253,7 @@ impl Backend {
     }
 
     pub(crate) fn emit(&self, e: Event) {
-        let _ = self.events.send(e);
+        let _ = self.events.try_send(e);
     }
 
     fn progress(&self, id: &str, done: usize, total: usize, key: Option<(u8, f32)>) {
@@ -650,7 +653,7 @@ impl Backend {
     fn sync_listener(&self, dev_mode: bool, log_size: usize, id: &str, device: &Device) {
         let events = self.events.clone();
         dev::sync_listener(dev_mode, log_size, id, device, move |id, entry| {
-            let _ = events.send(Event::HidLog { id: id.to_string(), entry: entry.clone() });
+            let _ = events.try_send(Event::HidLog { id: id.to_string(), entry: entry.clone() });
         });
     }
 
@@ -731,12 +734,18 @@ impl Backend {
         Ok(r)
     }
 
-    pub fn dev_diagnostics(&self, id: &str, uncensored: bool) -> Result<String, String> {
+    /// The bug-report text; `with_log` adds the traffic log, which shows what was typed.
+    pub fn dev_diagnostics(&self, id: &str, uncensored: bool, with_log: bool) -> Result<String, String> {
         let s = self.settings().clone();
         let d = self.device(id)?;
         let mut device = lock(&d);
         let info = dev::device_info(&mut device);
-        Ok(dev::report(info.as_ref(), &s, device.data(), &device.log().entries(), uncensored))
+        let entries = if with_log { device.log().entries() } else { Vec::new() };
+        let mut report = dev::report(info.as_ref(), &s, device.data(), &entries, uncensored);
+        if !with_log {
+            report.push_str("(hidden off the console's unlocked desktop)\n");
+        }
+        Ok(report)
     }
 }
 

@@ -26,6 +26,24 @@ pub struct Service {
 
 type R<T> = Result<T, String>;
 
+/// Bounds on what a client may store, so one cannot bloat the settings or the log.
+const MAX_ID: usize = 256;
+const MAX_NAME: usize = 128;
+const MAX_RECENT: usize = 1024;
+const MAX_COLUMNS: usize = 32;
+const MAX_COLUMN: usize = 64;
+const MAX_MACROS: usize = 1000;
+const MAX_STEPS: usize = 10_000;
+/// A profile file is a few kilobytes.
+const MAX_PROFILE: usize = 512 * 1024;
+
+fn within(text: &str, max: usize, what: &str) -> R<()> {
+    if text.chars().count() > max {
+        return Err(format!("{what} is longer than {max} characters"));
+    }
+    Ok(())
+}
+
 impl Service {
     /// `sees_input` tells whether a client may see what is typed now; `log` takes the
     /// server's lines about its connections.
@@ -57,6 +75,7 @@ impl Handler for Service {
     }
 
     fn rename_device(&self, _: &Peer, id: String, name: String) -> R<DevicesView> {
+        within(&name, MAX_NAME, "the name")?;
         self.backend.rename_device(&id, &name)
     }
 
@@ -65,6 +84,10 @@ impl Handler for Service {
     }
 
     fn set_last_device(&self, _: &Peer, id: String) -> R<()> {
+        within(&id, MAX_ID, "the keyboard id")?;
+        if !self.backend.devices().devices.iter().any(|d| d.id == id) {
+            return Err(format!("no keyboard {id}"));
+        }
         self.backend.set_last_device(id)
     }
 
@@ -99,6 +122,13 @@ impl Handler for Service {
         name: String,
         events: Vec<macros::Event>,
     ) -> R<(u16, MacroState)> {
+        within(&name, MAX_NAME, "the name")?;
+        if events.len() > MAX_STEPS {
+            return Err(format!("a macro has at most {MAX_STEPS} steps"));
+        }
+        if macro_id.is_none() && self.backend.macros(&id)?.macros.len() >= MAX_MACROS {
+            return Err(format!("the library holds at most {MAX_MACROS} macros"));
+        }
         self.backend.set_macro(&id, macro_id, name, events)
     }
 
@@ -195,6 +225,7 @@ impl Handler for Service {
     }
 
     fn rename_profile(&self, _: &Peer, id: String, profile: u32, name: String) -> R<ProfilesView> {
+        within(&name, MAX_NAME, "the name")?;
         self.backend.rename_profile(&id, profile, &name)
     }
 
@@ -219,6 +250,9 @@ impl Handler for Service {
     }
 
     fn import_profile(&self, _: &Peer, id: String, text: String) -> R<ImportView> {
+        if text.len() > MAX_PROFILE {
+            return Err("not a profile file: too large".into());
+        }
         self.backend.import_profile(&id, &text)
     }
 
@@ -276,10 +310,17 @@ impl Handler for Service {
     }
 
     fn add_dev_recent(&self, _: &Peer, line: String) -> R<()> {
+        within(&line, MAX_RECENT, "the line")?;
         self.backend.add_dev_recent(line)
     }
 
     fn set_dev_traffic(&self, _: &Peer, view: DevTraffic) -> R<()> {
+        if view.columns.len() > MAX_COLUMNS {
+            return Err(format!("at most {MAX_COLUMNS} columns"));
+        }
+        for column in view.columns.iter().chain([&view.show]) {
+            within(column, MAX_COLUMN, "a column")?;
+        }
         self.backend.set_dev_traffic(view)
     }
 
@@ -312,11 +353,89 @@ impl Handler for Service {
         self.backend.dev_macro(&id, macro_id)
     }
 
-    fn dev_diagnostics(&self, _: &Peer, id: String, uncensored: bool) -> R<String> {
-        self.backend.dev_diagnostics(&id, uncensored)
+    fn dev_diagnostics(&self, peer: &Peer, id: String, uncensored: bool) -> R<String> {
+        self.backend.dev_diagnostics(&id, uncensored, (self.sees_input)(peer))
     }
 
     fn log(&self, line: &str) {
         (self.log)(line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::DeviceData;
+    use easyrazer_api::{Level, Request, Role, dispatch};
+
+    const ID: &str = "1532:0266:TEST";
+
+    fn service(sees: bool) -> Service {
+        let (backend, _events) = Backend::new().unwrap();
+        let data = DeviceData { pid: 0x0266, ..DeviceData::default() };
+        backend.settings().devices.insert(ID.into(), data);
+        Service::new(backend, Box::new(move |_| sees), |_| {})
+    }
+
+    fn peer() -> Peer {
+        Peer { pid: 1, level: Level::High, sid: "S-1-5-21-1".into(), session: 1, role: Role::Window }
+    }
+
+    fn log_a_command(s: &Service) {
+        let d = s.backend.device(ID).unwrap();
+        crate::api::lock(&d).log().note("02:12", &[0xAB, 0xCD], None);
+    }
+
+    #[test]
+    fn key_input_is_refused_off_the_console() {
+        let s = service(false);
+        assert_eq!(s.dev_log(&peer(), ID.into()).unwrap_err(), NOT_LIVE);
+        assert_eq!(s.gamepad_input(&peer(), ID.into()).unwrap_err(), NOT_LIVE);
+        let s = service(true);
+        assert!(s.dev_log(&peer(), ID.into()).is_ok());
+    }
+
+    #[test]
+    fn diagnostics_leave_the_log_out_off_the_console() {
+        let hidden = service(false);
+        log_a_command(&hidden);
+        let report = hidden.dev_diagnostics(&peer(), ID.into(), true).unwrap();
+        assert!(!report.contains("02:12"), "{report}");
+        assert!(report.contains("hidden"));
+        let shown = service(true);
+        log_a_command(&shown);
+        assert!(shown.dev_diagnostics(&peer(), ID.into(), true).unwrap().contains("02:12"));
+    }
+
+    #[test]
+    fn stored_text_is_bounded() {
+        let s = service(true);
+        let long = "x".repeat(MAX_NAME + 1);
+        assert!(s.rename_device(&peer(), ID.into(), long.clone()).is_err());
+        assert!(s.rename_profile(&peer(), ID.into(), 1, long.clone()).is_err());
+        assert!(s.set_macro(&peer(), ID.into(), None, long, Vec::new()).is_err());
+        let steps = vec![razer_core::macros::Event::Delay { ms: 1 }; MAX_STEPS + 1];
+        assert!(s.set_macro(&peer(), ID.into(), None, "m".into(), steps).is_err());
+        assert!(s.add_dev_recent(&peer(), "y".repeat(MAX_RECENT + 1)).is_err());
+        let wide = DevTraffic { columns: vec!["c".into(); MAX_COLUMNS + 1], ..DevTraffic::default() };
+        assert!(s.set_dev_traffic(&peer(), wide).is_err());
+        assert!(s.import_profile(&peer(), ID.into(), "z".repeat(MAX_PROFILE + 1)).unwrap_err().contains("too large"));
+    }
+
+    #[test]
+    fn only_a_known_keyboard_can_be_picked() {
+        let s = service(true);
+        assert!(s.set_last_device(&peer(), "1532:0266:OTHER".into()).is_err());
+        assert!(s.set_last_device(&peer(), ID.into()).is_ok());
+    }
+
+    #[test]
+    fn dispatch_answers_with_the_reply_type() {
+        let s = service(true);
+        let value = dispatch(&s, &peer(), Request::devices {}).unwrap();
+        let view: DevicesView = serde_json::from_value(value).unwrap();
+        assert!(view.devices.iter().any(|d| d.id == ID));
+        let value = dispatch(&s, &peer(), Request::app_settings {}).unwrap();
+        assert!(serde_json::from_value::<AppSettings>(value).is_ok());
     }
 }
