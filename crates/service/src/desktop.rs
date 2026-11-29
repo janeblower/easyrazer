@@ -36,12 +36,14 @@ pub struct Desktop {
 }
 
 impl Desktop {
-    /// Starts from what Windows says of the console's session now: a service started while it
-    /// is locked gets no notice of that lock.
+    /// Starts from what Windows says of every session now: a service started after a logon or
+    /// a lock gets no notice of it.
     pub fn new() -> Self {
         let mut sessions = Sessions::default();
-        if let Some(console) = crate::sys::console_session() {
-            sessions.learn(console, crate::sys::session_state(console));
+        let mut known = crate::sys::sessions().unwrap_or_default();
+        known.extend(crate::sys::console_session());
+        for session in known.into_iter().filter(|&s| s != 0) {
+            sessions.learn(session, crate::sys::session_state(session));
         }
         Self {
             sessions: Mutex::new(sessions),
@@ -87,20 +89,21 @@ impl Desktop {
 
     /// Whether the secure desktop is up in `console`, looked at no more than every 250 ms.
     fn secure_ui(&self, console: u32) -> bool {
-        let mut scan = lock(&self.scan);
-        if let Some((at, session, up)) = *scan
+        if let Some((at, session, up)) = *lock(&self.scan)
             && session == console
             && at.elapsed() < SCAN_HOLDS
         {
             return up;
         }
+        // Listing processes takes a while; requests and the event hub do not wait on it.
         let up = scan_secure_ui(console);
-        *scan = Some((Instant::now(), console, up));
+        *lock(&self.scan) = Some((Instant::now(), console, up));
         up
     }
 }
 
-/// A process that cannot be listed counts as the secure desktop.
+/// A session whose processes cannot be listed, or a SYSTEM process of the secure desktop's
+/// name whose path cannot be read, counts as the secure desktop.
 fn scan_secure_ui(console: u32) -> bool {
     let Ok(system32) = easyrazer_backend::sys::windows_dir().map(|w| w.join("System32")) else {
         return true;
@@ -110,7 +113,9 @@ fn scan_secure_ui(console: u32) -> bool {
     };
     processes.iter().any(|p| {
         candidate(&p.name, p.system)
-            && crate::sys::process_path(p.pid).is_ok_and(|path| secure_program(&path, &system32))
+            && crate::sys::process_path(p.pid)
+                .ok()
+                .is_none_or(|path| secure_program(&path, &system32))
     })
 }
 
