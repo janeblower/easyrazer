@@ -2,6 +2,9 @@
 //! user's session. It tells the service whether a secure desktop is up and whether the
 //! foreground window belongs to a process above the session user's level. No process of the
 //! user can get into it or speak for it, unlike the tray helper.
+//!
+//! Hook events only wake it: any process may raise them, as fast as it likes, so the looking
+//! runs on its own thread at its own pace, and a flood of events cannot keep it from looking.
 
 use crate::sys;
 use easyrazer_api::{Client, Event, Helper, Notice, Options, PIPE_NAME, Role, Trust};
@@ -12,10 +15,13 @@ use std::time::{Duration, Instant};
 pub const WATCH: &str = "watch";
 
 /// The longest wait between two looks when no hook event comes.
-const LOOK_EVERY: Duration = Duration::from_millis(100);
+const LOOK_EVERY: Duration = Duration::from_millis(50);
+
+/// The shortest wait between two looks, however many hook events come.
+const LOOK_GAP: Duration = Duration::from_millis(10);
 
 /// What did not change is told again this often, so the service knows the watcher is alive.
-pub const HEARTBEAT: Duration = Duration::from_millis(500);
+pub const HEARTBEAT: Duration = Duration::from_millis(100);
 
 const RID_MEDIUM: u32 = 0x2000;
 
@@ -23,6 +29,13 @@ const RID_MEDIUM: u32 = 0x2000;
 struct Sight {
     secure: bool,
     elevated: bool,
+}
+
+/// What a look saw, and what tells one scene from the next: the foreground window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Look {
+    sight: Sight,
+    window: Option<usize>,
 }
 
 /// A desktop other than `Default`, or one that cannot be named, is a secure one: the lock
@@ -33,21 +46,73 @@ fn secure_desktop(name: io::Result<String>) -> bool {
 
 /// The foreground process, at integrity `foreground` (`Err`: its token cannot be read), runs above
 /// the session's user at `user`. With UAC off the user is High, and only what is above that
-/// counts; no user is taken as below Medium.
+/// counts; no user is taken as below Medium. No foreground window counts too: keys then go
+/// where the watcher cannot see.
 fn elevated(foreground: Option<io::Result<u32>>, user: Option<u32>) -> bool {
     let user = user.unwrap_or(RID_MEDIUM).max(RID_MEDIUM);
     match foreground {
-        None => false,
         Some(Ok(rid)) => rid > user,
-        Some(Err(_)) => true,
+        None | Some(Err(_)) => true,
     }
 }
 
-fn look(user: Option<u32>) -> Sight {
-    let foreground = sys::foreground_process().map(sys::process_integrity);
-    Sight {
-        secure: secure_desktop(sys::input_desktop()),
-        elevated: elevated(foreground, user),
+fn look(user: Option<u32>) -> Look {
+    let (window, foreground) = match sys::foreground() {
+        Some((window, rid)) => (Some(window), Some(rid)),
+        None => (None, None),
+    };
+    Look {
+        sight: Sight {
+            secure: secure_desktop(sys::input_desktop()),
+            elevated: elevated(foreground, user),
+        },
+        window,
+    }
+}
+
+/// When to look and when to tell.
+#[derive(Debug, Default)]
+struct Pacer {
+    looked: Option<Instant>,
+    /// A hook event came since the last look.
+    woken: bool,
+    told: Option<(Sight, Instant)>,
+    /// The last scene and when it began.
+    scene: Option<(Look, Instant)>,
+}
+
+impl Pacer {
+    /// How long until the next look is due.
+    fn due_in(&self, now: Instant) -> Duration {
+        let Some(at) = self.looked else {
+            return Duration::ZERO;
+        };
+        let gap = if self.woken { LOOK_GAP } else { LOOK_EVERY };
+        gap.saturating_sub(now.saturating_duration_since(at))
+    }
+
+    fn wake(&mut self) {
+        self.woken = true;
+    }
+
+    /// Takes a look at `now`; what to tell the service, if anything: the sight and how long the
+    /// scene has held. A look that found no foreground window is taken again soon.
+    fn looked(&mut self, look: Look, now: Instant) -> Option<(Sight, Duration)> {
+        self.looked = Some(now);
+        self.woken = look.window.is_none();
+        let began = match self.scene {
+            Some((last, began)) if last == look => began,
+            _ => now,
+        };
+        self.scene = Some((look, began));
+        let due = self.told.is_none_or(|(last, at)| {
+            last != look.sight || now.saturating_duration_since(at) >= HEARTBEAT
+        });
+        if !due {
+            return None;
+        }
+        self.told = Some((look.sight, now));
+        Some((look.sight, now.saturating_duration_since(began)))
     }
 }
 
@@ -74,24 +139,35 @@ pub fn run() -> io::Result<()> {
         }
         std::process::exit(0);
     });
-    let hooks = sys::Hooks::install()?;
+    std::thread::spawn(|| {
+        if let Err(e) = sys::pump_hooks() {
+            eprintln!("cannot hook the foreground: {e}");
+        }
+    });
     let mut user = None;
-    let mut told: Option<(Sight, Instant)> = None;
+    let mut pacer = Pacer::default();
     loop {
-        hooks.wait(LOOK_EVERY);
+        let wait = pacer.due_in(Instant::now());
+        if !wait.is_zero() {
+            // Once woken, the rest of the gap is slept off whatever else comes.
+            if pacer.woken {
+                std::thread::sleep(wait);
+            } else if sys::wait_for_change(wait) {
+                pacer.wake();
+            }
+            continue;
+        }
+        // Asked again until it answers: a failure is not kept.
         if user.is_none() {
             user = sys::session_user_integrity().ok();
         }
-        let sight = look(user);
-        let now = Instant::now();
-        let due =
-            told.is_none_or(|(last, at)| last != sight || now.duration_since(at) >= HEARTBEAT);
-        if due {
+        let seen = look(user);
+        if let Some((sight, steady)) = pacer.looked(seen, Instant::now()) {
             client.helper(Helper::Desktop {
                 secure: sight.secure,
                 elevated: sight.elevated,
+                steady_ms: u32::try_from(steady.as_millis()).unwrap_or(u32::MAX),
             });
-            told = Some((sight, now));
         }
     }
 }
@@ -112,7 +188,7 @@ mod tests {
     #[test]
     fn elevated_is_above_the_sessions_user() {
         let (medium, high, system) = (Some(0x2000), Some(0x3000), Some(0x4000));
-        assert!(!elevated(None, medium), "no foreground window");
+        assert!(elevated(None, medium), "no foreground window");
         assert!(!elevated(Some(Ok(0x2000)), medium));
         assert!(
             !elevated(Some(Ok(0x1000)), medium),
@@ -138,5 +214,102 @@ mod tests {
             "an unknown user counts as Medium"
         );
         assert!(elevated(Some(Ok(0x3000)), Some(0x1000)));
+    }
+
+    fn seen(elevated: bool, window: usize) -> Look {
+        Look {
+            sight: Sight {
+                secure: false,
+                elevated,
+            },
+            window: Some(window),
+        }
+    }
+
+    /// Runs the watcher's loop for `span` on a made-up clock, a hook event before every wait
+    /// when `flood`; the times of the looks.
+    fn simulate(flood: bool, span: Duration) -> Vec<Duration> {
+        let start = Instant::now();
+        let mut now = start;
+        let mut pacer = Pacer::default();
+        let mut looks = Vec::new();
+        while now - start < span {
+            let wait = pacer.due_in(now);
+            if !wait.is_zero() {
+                if flood && !pacer.woken {
+                    pacer.wake();
+                } else {
+                    now += wait;
+                }
+                continue;
+            }
+            looks.push(now - start);
+            pacer.looked(seen(false, 1), now);
+        }
+        looks
+    }
+
+    #[test]
+    fn a_flood_of_events_neither_stops_the_looks_nor_makes_them_spin() {
+        for flood in [false, true] {
+            let looks = simulate(flood, Duration::from_secs(1));
+            let gaps: Vec<_> = looks.windows(2).map(|w| w[1] - w[0]).collect();
+            assert!(
+                gaps.iter().all(|&g| g <= LOOK_EVERY),
+                "flood {flood}: a look every 50 ms"
+            );
+            assert!(
+                gaps.iter().all(|&g| g >= LOOK_GAP),
+                "flood {flood}: one look per 10 ms at most"
+            );
+        }
+        assert_eq!(simulate(false, Duration::from_secs(1)).len(), 20);
+        assert_eq!(simulate(true, Duration::from_secs(1)).len(), 100);
+    }
+
+    #[test]
+    fn changes_are_told_at_once_and_the_rest_with_the_heartbeat() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut pacer = Pacer::default();
+        assert!(pacer.looked(seen(false, 1), t).is_some());
+        assert_eq!(pacer.looked(seen(false, 1), ms(50)), None);
+        assert_eq!(
+            pacer.looked(seen(false, 1), ms(100)),
+            Some((seen(false, 1).sight, Duration::from_millis(100))),
+            "heartbeat, the scene held 100 ms"
+        );
+        assert_eq!(
+            pacer.looked(seen(true, 2), ms(120)),
+            Some((seen(true, 2).sight, Duration::ZERO)),
+            "a change, told at once"
+        );
+        assert_eq!(
+            pacer.looked(seen(true, 3), ms(150)),
+            None,
+            "another window, same sight"
+        );
+        assert_eq!(
+            pacer.looked(seen(true, 3), ms(220)),
+            Some((seen(true, 3).sight, Duration::from_millis(70))),
+            "the new window started the scene again"
+        );
+    }
+
+    #[test]
+    fn no_foreground_window_is_looked_at_again_soon() {
+        let t = Instant::now();
+        let mut pacer = Pacer::default();
+        let none = Look {
+            sight: Sight {
+                secure: false,
+                elevated: true,
+            },
+            window: None,
+        };
+        pacer.looked(none, t);
+        assert_eq!(pacer.due_in(t), LOOK_GAP);
+        pacer.looked(seen(false, 1), t + LOOK_GAP);
+        assert_eq!(pacer.due_in(t + LOOK_GAP), LOOK_EVERY);
     }
 }

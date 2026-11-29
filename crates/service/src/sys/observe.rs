@@ -3,10 +3,12 @@
 use super::process::owned;
 use super::{check, token_integrity};
 use std::io;
-use std::os::windows::io::OwnedHandle;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::ptr;
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{HANDLE, HWND};
+use windows_sys::Win32::Security::TOKEN_QUERY;
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
@@ -14,12 +16,13 @@ use windows_sys::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSQueryUs
 use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_READOBJECTS, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow,
-    GetWindowThreadProcessId, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
-    TranslateMessage, WINEVENT_OUTOFCONTEXT,
+    GetMessageW, GetWindowThreadProcessId, MSG, TranslateMessage, WINEVENT_OUTOFCONTEXT,
 };
 
 /// DLLs come from System32 only: the watcher needs nothing else, and runs as SYSTEM.
@@ -54,17 +57,44 @@ pub fn input_desktop() -> io::Result<String> {
     Ok(String::from_utf16_lossy(&name[..length]))
 }
 
-/// The process of the foreground window; `None` while no window has the foreground.
-pub fn foreground_process() -> Option<u32> {
+fn owner(window: HWND) -> u32 {
+    let mut pid = 0;
+    // SAFETY: `pid` is a live local; a window that is gone gives 0.
+    unsafe { GetWindowThreadProcessId(window, &mut pid) };
+    pid
+}
+
+/// The foreground window, as a number that tells windows apart, and the integrity RID of its
+/// process; `None` while no window has the foreground. The window is asked for its process
+/// again once the process is open: a PID reused in between would otherwise be graded instead.
+pub fn foreground() -> Option<(usize, io::Result<u32>)> {
     // SAFETY: no arguments.
     let window: HWND = unsafe { GetForegroundWindow() };
     if window.is_null() {
         return None;
     }
-    let mut pid = 0;
-    // SAFETY: `pid` is a live local; a window that just closed gives 0.
-    unsafe { GetWindowThreadProcessId(window, &mut pid) };
-    (pid != 0).then_some(pid)
+    Some((window as usize, window_integrity(window)))
+}
+
+fn window_integrity(window: HWND) -> io::Result<u32> {
+    let pid = owner(window);
+    if pid == 0 {
+        return Err(io::Error::other("the window is gone"));
+    }
+    // SAFETY: opens for querying only; the handle is owned below.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let process = owned(process);
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: the process handle is open; `token` receives a handle we then own.
+    check(unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) })?;
+    let rid = token_integrity(&owned(token))?;
+    if owner(window) != pid {
+        return Err(io::Error::other("the window changed hands"));
+    }
+    Ok(rid)
 }
 
 /// The integrity RID of the user logged on in this process's session.
@@ -79,6 +109,10 @@ pub fn session_user_integrity() -> io::Result<u32> {
     token_integrity(&token)
 }
 
+/// Set by the hooks, taken by `wait_for_change`.
+static CHANGED: Mutex<bool> = Mutex::new(false);
+static WAKE: Condvar = Condvar::new();
+
 extern "system" fn noticed(
     _hook: HWINEVENTHOOK,
     _event: u32,
@@ -88,59 +122,57 @@ extern "system" fn noticed(
     _thread: u32,
     _time: u32,
 ) {
-    // Only waking the loop matters: it looks again after every message.
+    // Only a wake-up: what changed is looked at by the watching thread, at its own pace, so a
+    // flood of events cannot keep it from looking.
+    *CHANGED.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    WAKE.notify_one();
 }
 
-/// Hooks that wake `wait` when the foreground window or the input desktop changes; on the
-/// thread that waits, until dropped.
-pub struct Hooks(Vec<HWINEVENTHOOK>);
-
-impl Hooks {
-    pub fn install() -> io::Result<Self> {
-        let mut hooks = Vec::new();
-        for event in [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_DESKTOPSWITCH] {
-            // SAFETY: an out-of-context hook with a callback that lives as long as the program.
-            let hook = unsafe {
-                SetWinEventHook(
-                    event,
-                    event,
-                    ptr::null_mut(),
-                    Some(noticed),
-                    0,
-                    0,
-                    WINEVENT_OUTOFCONTEXT,
-                )
-            };
-            if hook.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            hooks.push(hook);
-        }
-        Ok(Self(hooks))
-    }
-
-    /// Waits up to `timeout` for a hook event or another message, and handles what came.
-    pub fn wait(&self, timeout: Duration) {
-        let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
-        // SAFETY: no handles to wait on; only the message queue.
-        unsafe { MsgWaitForMultipleObjects(0, ptr::null(), 0, ms, QS_ALLINPUT) };
-        let mut msg = MSG::default();
-        // SAFETY: `msg` is a live local; messages of this thread only.
-        while unsafe { PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
-            // SAFETY: `msg` was just filled by PeekMessageW.
-            unsafe {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-    }
+/// Waits up to `timeout` for the foreground window or the input desktop to change; whether
+/// one did.
+pub fn wait_for_change(timeout: Duration) -> bool {
+    let changed = CHANGED.lock().unwrap_or_else(PoisonError::into_inner);
+    let (mut changed, _) = WAKE
+        .wait_timeout_while(changed, timeout, |changed| !*changed)
+        .unwrap_or_else(PoisonError::into_inner);
+    std::mem::take(&mut *changed)
 }
 
-impl Drop for Hooks {
-    fn drop(&mut self) {
-        for &hook in &self.0 {
-            // SAFETY: each hook was installed by this thread and is unhooked once.
-            unsafe { UnhookWinEvent(hook) };
+/// Hooks the foreground window and the input desktop changing, then handles the thread's
+/// messages for as long as the program runs; `wait_for_change` hears of each event.
+pub fn pump_hooks() -> io::Result<()> {
+    let mut hooks = Vec::new();
+    for event in [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_DESKTOPSWITCH] {
+        // SAFETY: an out-of-context hook with a callback that lives as long as the program.
+        let hook = unsafe {
+            SetWinEventHook(
+                event,
+                event,
+                ptr::null_mut(),
+                Some(noticed),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        if hook.is_null() {
+            let e = io::Error::last_os_error();
+            for hook in hooks {
+                // SAFETY: installed above by this thread, unhooked once.
+                unsafe { UnhookWinEvent(hook) };
+            }
+            return Err(e);
+        }
+        hooks.push(hook);
+    }
+    let mut msg = MSG::default();
+    // SAFETY: `msg` is a live local; messages of this thread only.
+    while unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) } > 0 {
+        // SAFETY: `msg` was just filled by GetMessageW.
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
     }
+    Ok(())
 }
