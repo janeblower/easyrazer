@@ -190,6 +190,8 @@ fn path(active: bool, ready: Option<bool>, elevated: bool, claim: &Claim, now: I
         Why::NotInstalled
     } else if !elevated {
         Why::NeedsAdmin
+    } else if claim.incompatible() {
+        Why::Incompatible
     } else if !claim.may_try(now) {
         Why::Error { retry_in: claim.wait(now) }
     } else {
@@ -395,6 +397,12 @@ mod tests {
         assert_eq!(path(false, yes, false, &fine, t), Path::SendInput(Why::NeedsAdmin));
         assert_eq!(path(false, yes, true, &failed, t), wait);
         assert_eq!(path(false, yes, true, &fine, t), Path::SendInput(Why::Starting));
+        let mut other = Claim::default();
+        other.refused(&io::ErrorKind::Unsupported.into(), t);
+        assert_eq!(path(false, yes, true, &other, t), Path::SendInput(Why::Incompatible));
+        let mut denied = Claim::default();
+        denied.refused(&io::ErrorKind::PermissionDenied.into(), t);
+        assert_eq!(path(false, yes, true, &denied, t), wait);
         assert_eq!(path(false, yes, true, &failed, t + REOPEN), Path::SendInput(Why::Starting));
     }
 }
