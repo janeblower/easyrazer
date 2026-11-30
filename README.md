@@ -160,7 +160,9 @@ installer is built from the three executables by [Inno Setup 6](https://jrsoftwa
 Developing without the installer: in a console as administrator run
 `cargo run -p easyrazer-service -- --console`, and in another console, with
 `EASYRAZER_SERVICE=console` set, `cargo run -p easyrazer-ui` (debug builds only). The window
-then talks to that console service instead of the installed one.
+then talks to that console service instead of the installed one. The hidshim virtual keyboard
+is not available in this mode, since only the service running as SYSTEM may claim it: keys go
+out through `SendInput`. To check the driver path, use the installed service.
 
 The About window lists third-party licenses only in a build made with them: install
 cargo-about (`cargo install cargo-about --locked --features cli`), run
