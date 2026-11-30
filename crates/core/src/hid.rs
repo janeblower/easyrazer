@@ -1,6 +1,7 @@
 //! [`Transport`] over the control interface of any keyboard with an embedded description.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
+use std::time::{Duration, Instant};
 
 use hidapi::{HidApi, HidDevice};
 
@@ -30,11 +31,11 @@ impl HidTransport {
 
 impl Transport for HidTransport {
     fn send_feature(&self, report: &Report) -> Result<(), Error> {
-        send_feature(self.file.raw(), report).map_err(io)
+        send_feature(self.file.raw(), self.file.feature_len(), report).map_err(io)
     }
 
     fn get_feature(&self, report: &mut Report) -> Result<(), Error> {
-        get_feature(self.file.raw(), report).map_err(io)
+        get_feature(self.file.raw(), self.file.feature_len(), report).map_err(io)
     }
 
     fn tid(&self) -> u8 {
@@ -45,15 +46,18 @@ impl Transport for HidTransport {
 impl Drop for HidTransport {
     fn drop(&mut self) {
         let raw = self.file.raw() as usize;
-        controls().retain(|&(h, _)| h != raw);
+        controls().retain(|b| b.handle != raw);
     }
 }
 
 /// Control interfaces open in this process, so a dying one can hand its keyboards back to the
 /// firmware through them: an exclusive one cannot be opened a second time.
-static CONTROLS: Mutex<Vec<(usize, u8)>> = Mutex::new(Vec::new());
+static CONTROLS: Mutex<Vec<Borrowed>> = Mutex::new(Vec::new());
 
-fn controls() -> std::sync::MutexGuard<'static, Vec<(usize, u8)>> {
+/// How long a dying process waits for another thread to finish opening or closing one.
+const CONTROLS_WAIT: Duration = Duration::from_millis(200);
+
+fn controls() -> std::sync::MutexGuard<'static, Vec<Borrowed>> {
     CONTROLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -61,15 +65,16 @@ fn controls() -> std::sync::MutexGuard<'static, Vec<(usize, u8)>> {
 pub struct Borrowed {
     handle: usize,
     tid: u8,
+    feature_len: usize,
 }
 
 impl Transport for Borrowed {
     fn send_feature(&self, report: &Report) -> Result<(), Error> {
-        send_feature(self.handle as _, report).map_err(io)
+        send_feature(self.handle as _, self.feature_len, report).map_err(io)
     }
 
     fn get_feature(&self, report: &mut Report) -> Result<(), Error> {
-        get_feature(self.handle as _, report).map_err(io)
+        get_feature(self.handle as _, self.feature_len, report).map_err(io)
     }
 
     fn tid(&self) -> u8 {
@@ -77,13 +82,21 @@ impl Transport for Borrowed {
     }
 }
 
-/// Calls `f` with every control interface this process holds open; none while another thread
-/// is opening or closing one. The handles stay open throughout.
-pub fn with_open_controls(mut f: impl FnMut(&Borrowed)) {
-    let Ok(open) = CONTROLS.try_lock() else { return };
-    for &(handle, tid) in open.iter() {
-        f(&Borrowed { handle, tid });
-    }
+/// Calls `f` with every control interface this process holds open; the handles stay open
+/// throughout. Waits a moment for a thread opening or closing one, but not forever: the caller
+/// may be that thread, panicking. `false` when it gave up.
+pub fn with_open_controls(mut f: impl FnMut(&Borrowed)) -> bool {
+    let start = Instant::now();
+    let open = loop {
+        match CONTROLS.try_lock() {
+            Ok(open) => break open,
+            Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+            Err(TryLockError::WouldBlock) if start.elapsed() < CONTROLS_WAIT => std::thread::sleep(Duration::from_millis(5)),
+            Err(TryLockError::WouldBlock) => return false,
+        }
+    };
+    open.iter().for_each(&mut f);
+    true
 }
 
 fn io(e: std::io::Error) -> Error {
@@ -142,7 +155,7 @@ pub fn open_control(api: &HidApi, unit: &Unit, share: Share) -> Result<HidTransp
     }
     .map_err(io)?;
     let mut open = controls();
-    open.push((file.raw() as usize, unit.spec.tid));
+    open.push(Borrowed { handle: file.raw() as usize, tid: unit.spec.tid, feature_len: file.feature_len() });
     drop(open);
     Ok(HidTransport { file, tid: unit.spec.tid })
 }
@@ -270,10 +283,10 @@ mod tests {
         eprintln!("{}: control interface {:?}", unit.spec.name, t.share());
         assert!(!crate::control::serial(&t).unwrap().is_empty());
         let mut seen = 0;
-        with_open_controls(|b| seen += usize::from(crate::control::serial(b).is_ok()));
+        assert!(with_open_controls(|b| seen += usize::from(crate::control::serial(b).is_ok())));
         assert_eq!(seen, 1);
         drop(t);
-        with_open_controls(|_| panic!("closed interfaces are forgotten"));
+        assert!(with_open_controls(|_| panic!("closed interfaces are forgotten")));
     }
 
     #[test]

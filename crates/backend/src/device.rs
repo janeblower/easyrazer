@@ -1418,18 +1418,29 @@ fn parked() -> bool {
     PARKED.load(Ordering::Relaxed)
 }
 
+/// How long a dying process waits for its keyboards to go back to hardware mode.
+const RELEASE_WAIT: Duration = Duration::from_secs(2);
+
 /// Last resort when the process is going down: a keyboard left in driver mode types nothing.
+/// On a thread of its own, so a feature request that hangs does not hold the exit up.
 pub fn release_keyboard() {
-    // An interface this process holds exclusively cannot be opened again.
-    hid::with_open_controls(|t| {
-        let _ = control::set_hardware_mode(t);
-    });
-    let Ok(api) = HidApi::new() else { return };
-    for unit in hid::units(&api) {
-        if let Ok(t) = hid::open_control(&api, &unit, hid::Share::Shared) {
-            let _ = control::set_hardware_mode(&t);
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // An interface this process holds exclusively cannot be opened again; a shared one may
+        // still be, below, if the registry stayed busy.
+        hid::with_open_controls(|t| {
+            let _ = control::set_hardware_mode(t);
+        });
+        if let Ok(api) = HidApi::new() {
+            for unit in hid::units(&api) {
+                if let Ok(t) = hid::open_control(&api, &unit, hid::Share::Shared) {
+                    let _ = control::set_hardware_mode(&t);
+                }
+            }
         }
-    }
+        let _ = done.send(());
+    });
+    let _ = finished.recv_timeout(RELEASE_WAIT);
 }
 
 /// Settings from an older description may name effects that no longer exist.

@@ -10,7 +10,7 @@ use std::ptr;
 use std::sync::Mutex;
 
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
-    HIDP_CAPS, HIDP_STATUS_SUCCESS, HidD_FreePreparsedData, HidD_GetFeature, HidD_GetPreparsedData, HidD_SetFeature, HidP_GetCaps,
+    HIDP_CAPS, HIDP_STATUS_SUCCESS, HidD_FlushQueue, HidD_FreePreparsedData, HidD_GetFeature, HidD_GetPreparsedData, HidD_SetFeature, HidP_GetCaps,
 };
 use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile};
@@ -30,6 +30,7 @@ pub enum Share {
 pub struct HidFile {
     reader: Option<Mutex<Reader>>,
     share: Share,
+    feature_len: usize,
     handle: OwnedHandle,
 }
 
@@ -65,8 +66,9 @@ impl HidFile {
         // SAFETY: `path` is NUL-terminated and alive for the call; no security attributes or template.
         let raw = unsafe { CreateFileW(path.as_ptr(), GENERIC_READ | GENERIC_WRITE, mode, ptr::null(), OPEN_EXISTING, flags, ptr::null_mut()) };
         let handle = owned(raw)?;
-        let reader = if reads { Some(Mutex::new(Reader::new(input_length(&handle)?)?)) } else { None };
-        Ok(Self { reader, share, handle })
+        let caps = caps(&handle)?;
+        let reader = if reads { Some(Mutex::new(Reader::new(usize::from(caps.InputReportByteLength))?)) } else { None };
+        Ok(Self { reader, share, feature_len: usize::from(caps.FeatureReportByteLength), handle })
     }
 
     pub fn share(&self) -> Share {
@@ -75,6 +77,17 @@ impl HidFile {
 
     pub fn raw(&self) -> HANDLE {
         self.handle.as_raw_handle()
+    }
+
+    /// Bytes in the collection's longest feature report, its number included.
+    pub fn feature_len(&self) -> usize {
+        self.feature_len
+    }
+
+    /// Drops the input reports Windows queued while nobody read them.
+    pub fn flush(&self) -> io::Result<()> {
+        // SAFETY: the handle is open for the call.
+        if unsafe { HidD_FlushQueue(self.raw()) } { Ok(()) } else { Err(io::Error::last_os_error()) }
     }
 
     /// Waits up to `ms` (negative: forever) for an input report; 0 bytes on timeout. A report
@@ -141,28 +154,41 @@ impl Reader {
     }
 }
 
-/// Sends a feature report; the first byte is its number.
-pub fn send_feature(handle: HANDLE, report: &[u8]) -> io::Result<()> {
-    // SAFETY: the report is readable for its length; the caller keeps `handle` open.
-    if unsafe { HidD_SetFeature(handle, report.as_ptr().cast(), report.len() as u32) } {
+/// `report` padded with zeros to `len`, which Windows may require of a feature report.
+fn padded(report: &[u8], len: usize) -> Vec<u8> {
+    let mut out = report.to_vec();
+    if out.len() < len {
+        out.resize(len, 0);
+    }
+    out
+}
+
+/// Sends a feature report; the first byte is its number. Padded to the collection's feature
+/// report length, as hidapi does.
+pub fn send_feature(handle: HANDLE, feature_len: usize, report: &[u8]) -> io::Result<()> {
+    let buf = padded(report, feature_len);
+    // SAFETY: the buffer is readable for its length; the caller keeps `handle` open.
+    if unsafe { HidD_SetFeature(handle, buf.as_ptr().cast(), buf.len() as u32) } {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
     }
 }
 
-/// Reads the feature report numbered by `report[0]` into `report`.
-pub fn get_feature(handle: HANDLE, report: &mut [u8]) -> io::Result<()> {
-    // SAFETY: the report is writable for its length; the caller keeps `handle` open.
-    if unsafe { HidD_GetFeature(handle, report.as_mut_ptr().cast(), report.len() as u32) } {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+/// Reads the feature report numbered by `report[0]` into `report`, through a buffer of the
+/// collection's feature report length.
+pub fn get_feature(handle: HANDLE, feature_len: usize, report: &mut [u8]) -> io::Result<()> {
+    let mut buf = padded(&report[..report.len().min(1)], feature_len.max(report.len()));
+    // SAFETY: the buffer is writable for its length; the caller keeps `handle` open.
+    if !unsafe { HidD_GetFeature(handle, buf.as_mut_ptr().cast(), buf.len() as u32) } {
+        return Err(io::Error::last_os_error());
     }
+    let n = report.len();
+    report.copy_from_slice(&buf[..n]);
+    Ok(())
 }
 
-/// Bytes in the collection's longest input report, its number included.
-fn input_length(handle: &OwnedHandle) -> io::Result<usize> {
+fn caps(handle: &OwnedHandle) -> io::Result<HIDP_CAPS> {
     let mut data = 0;
     // SAFETY: the handle is open; `data` is writable.
     if !unsafe { HidD_GetPreparsedData(handle.as_raw_handle(), &mut data) } {
@@ -176,7 +202,7 @@ fn input_length(handle: &OwnedHandle) -> io::Result<usize> {
     if status != HIDP_STATUS_SUCCESS {
         return Err(io::Error::other(format!("HidP_GetCaps: {status:#x}")));
     }
-    Ok(usize::from(caps.InputReportByteLength))
+    Ok(caps)
 }
 
 fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
@@ -185,5 +211,16 @@ fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
     } else {
         // SAFETY: the call returned a fresh handle that nothing else owns.
         Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::padded;
+
+    #[test]
+    fn short_feature_reports_are_padded_and_long_ones_kept() {
+        assert_eq!(padded(&[0, 1], 4), [0, 1, 0, 0]);
+        assert_eq!(padded(&[0, 1, 2], 2), [0, 1, 2]);
     }
 }
