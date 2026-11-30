@@ -7,8 +7,8 @@ license.workspace = true
 # The hidshim-drivers.zip and hidshim-drivers-arm64.zip of the hidshim tag below, which CI builds into the service:
 # bump together with the tag.
 [package.metadata.hidshim]
-drivers-sha256 = "8781171b1d845c1349b9314dd9e4cbd906ac62e2cc324429427351d633acc28d"
-drivers-arm64-sha256 = "8b3797df755b0faf595acf0389d383ea698307bd0b04389b2160f35eecfa2f14"
+drivers-sha256 = "bafa2b3cf32de4ff4cb107d8e36547635bd0994851665048556474edce050280"
+drivers-arm64-sha256 = "a2d7d13b099a044bdaf7fe768aaf279419a03f6730f350c572965545cab98d7b"
 
 [dependencies]
 easyrazer-api = { path = "../api" }
@@ -16,7 +16,7 @@ easyrazer-sys = { path = "../sys" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 hidapi = "2"
-hidshim = { git = "https://github.com/janeblower/hidshim", tag = "0.5.1", optional = true }
+hidshim = { git = "https://github.com/janeblower/hidshim", tag = "1.0.0", optional = true }
 razer-core = { path = "../core", features = ["hid"] }
 windows-sys = { version = "0.61", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_System_Power", "Win32_UI_Shell", "Win32_System_Registry", "Win32_System_Diagnostics_ToolHelp", "Win32_Foundation", "Win32_Security", "Win32_System_StationsAndDesktops", "Win32_System_Shutdown", "Win32_System_Threading", "Win32_System_Memory", "Win32_UI_Accessibility", "Win32_UI_Input", "Win32_Graphics_Gdi", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_Networking_WinHttp", "Win32_Security_Cryptography", "Win32_Globalization", "Win32_System_Time", "Win32_Media", "Win32_System_SystemInformation", "Win32_System_LibraryLoader", "Win32_System_JobObjects", "Win32_System_Com"] }
 winreg = "0.56"
