@@ -242,7 +242,7 @@ fn open_keyboard(engine: Arc<Mutex<Engine>>, stop: Arc<AtomicBool>, sink: Sink, 
     let (finished, done) = mpsc::channel::<()>();
     std::thread::spawn(move || {
         let _finished = finished;
-        if !hidout::elevated() {
+        if !hidout::system() {
             out.tried();
             return sink(Output::KeyboardDriver);
         }
@@ -258,7 +258,12 @@ fn open_keyboard(engine: Arc<Mutex<Engine>>, stop: Arc<AtomicBool>, sink: Sink, 
                 continue;
             }
             let may = hidout::claim().may_try(Instant::now());
-            let attached = may && hidout::open().is_ok_and(|d| switch(&engine, &stop, &sink, &out, d));
+            let opened = if may { Some(hidout::open()) } else { None };
+            let (attached, refusal) = match opened {
+                Some(Ok(d)) => (switch(&engine, &stop, &sink, &out, d), None),
+                Some(Err(e)) => (false, Some(e)),
+                None => (false, None),
+            };
             if stop.load(Ordering::SeqCst) {
                 return;
             }
@@ -267,8 +272,10 @@ fn open_keyboard(engine: Arc<Mutex<Engine>>, stop: Arc<AtomicBool>, sink: Sink, 
             if attached {
                 claim.attached(now);
             } else {
-                if may {
-                    claim.failed(now);
+                match &refusal {
+                    Some(e) => claim.refused(e, now),
+                    None if may => claim.failed(now),
+                    None => {}
                 }
                 wait = claim.wait(now);
             }

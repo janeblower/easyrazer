@@ -26,16 +26,31 @@ pub struct Claim {
     delay: Duration,
     up: Option<Instant>,
     retry_at: Option<Instant>,
+    /// The last claim was refused because the driver speaks another protocol.
+    incompatible: bool,
 }
 
 impl Claim {
     const fn new() -> Self {
-        Self { delay: Duration::ZERO, up: None, retry_at: None }
+        Self { delay: Duration::ZERO, up: None, retry_at: None, incompatible: false }
     }
 
     pub fn attached(&mut self, now: Instant) {
         self.up = Some(now);
         self.retry_at = None;
+        self.incompatible = false;
+    }
+
+    /// Whether the driver installed speaks a protocol this build does not: only an update of
+    /// EasyRazer or of the driver fixes it.
+    pub fn incompatible(&self) -> bool {
+        self.incompatible
+    }
+
+    /// A claim failed with `error`.
+    pub fn refused(&mut self, error: &io::Error, now: Instant) {
+        self.failed(now);
+        self.incompatible = error.kind() == io::ErrorKind::Unsupported;
     }
 
     /// The claim failed, or the claimed driver did.
@@ -62,7 +77,13 @@ pub fn claim() -> MutexGuard<'static, Claim> {
     CLAIM.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The process may claim the keyboard: it runs elevated or as SYSTEM.
+/// The process may claim the keyboard: hidshim 1.0 lets only SYSTEM, which the service is.
+pub fn system() -> bool {
+    static SYSTEM: OnceLock<bool> = OnceLock::new();
+    *SYSTEM.get_or_init(|| crate::sys::is_system(crate::sys::current_process()))
+}
+
+/// The process may change the drivers: it runs elevated or as SYSTEM.
 pub fn elevated() -> bool {
     static ELEVATED: OnceLock<bool> = OnceLock::new();
     *ELEVATED.get_or_init(|| crate::sys::integrity(crate::sys::current_process()).is_some_and(|l| l >= HIGH_INTEGRITY))
@@ -71,7 +92,7 @@ pub fn elevated() -> bool {
 /// The keyboard is installed and running, this process may claim it and no recent claim
 /// failed, so keys will reach elevated windows too. Cheap: the status is polled elsewhere.
 pub fn usable() -> bool {
-    elevated() && ready() == Some(true) && claim().may_try(Instant::now())
+    system() && ready() == Some(true) && claim().may_try(Instant::now())
 }
 
 /// The last polled status of the keyboard; polling starts on the first call and reads `None`
@@ -124,7 +145,9 @@ struct Driver(hidshim::Keyboard);
 #[cfg(feature = "keyboard")]
 impl Device for Driver {
     fn submit(&mut self, r: &Report) -> io::Result<()> {
-        let mut s = hidshim::KeyboardState { consumer: r.consumer, buttons: r.buttons, ..Default::default() };
+        let mut s = hidshim::KeyboardState::default();
+        s.consumer = r.consumer;
+        s.buttons = r.buttons;
         for u in r.held() {
             s.keys.set(u, true);
         }

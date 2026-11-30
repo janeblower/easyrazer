@@ -15,7 +15,7 @@ use razer_core::rapid::Output;
 use crate::engine::Sink;
 pub use easyrazer_api::dto::{KeyPath as Path, KeyPathWhy as Why};
 
-pub use claim::{Claim, REOPEN, claim, elevated, open, usable};
+pub use claim::{Claim, REOPEN, claim, elevated, open, system, usable};
 use claim::ready;
 pub use plan::{Report, Step, plan};
 
@@ -180,7 +180,7 @@ fn send(d: &mut dyn Device, step: &Step) -> io::Result<()> {
     }
 }
 
-fn path(active: bool, ready: Option<bool>, elevated: bool, claim: &Claim, now: Instant) -> Path {
+fn path(active: bool, ready: Option<bool>, system: bool, claim: &Claim, now: Instant) -> Path {
     if active {
         return Path::Driver;
     }
@@ -188,8 +188,10 @@ fn path(active: bool, ready: Option<bool>, elevated: bool, claim: &Claim, now: I
         Why::Checking
     } else if ready == Some(false) {
         Why::NotInstalled
-    } else if !elevated {
-        Why::NeedsAdmin
+    } else if !system {
+        Why::NeedsService
+    } else if claim.incompatible() {
+        Why::Incompatible
     } else if !claim.may_try(now) {
         Why::Error { retry_in: claim.wait(now) }
     } else {
@@ -222,7 +224,7 @@ pub fn current_path() -> Option<Path> {
     if engines.is_empty() {
         return None;
     }
-    Some(path(active_of(&engines).is_some(), ready(), elevated(), &claim(), Instant::now()))
+    Some(path(active_of(&engines).is_some(), ready(), system(), &claim(), Instant::now()))
 }
 
 #[cfg(test)]
@@ -392,9 +394,15 @@ mod tests {
         assert_eq!(path(true, yes, true, &failed, t), Path::Driver);
         assert_eq!(path(false, None, true, &fine, t), Path::SendInput(Why::Checking));
         assert_eq!(path(false, no, false, &fine, t), Path::SendInput(Why::NotInstalled));
-        assert_eq!(path(false, yes, false, &fine, t), Path::SendInput(Why::NeedsAdmin));
+        assert_eq!(path(false, yes, false, &fine, t), Path::SendInput(Why::NeedsService));
         assert_eq!(path(false, yes, true, &failed, t), wait);
         assert_eq!(path(false, yes, true, &fine, t), Path::SendInput(Why::Starting));
+        let mut other = Claim::default();
+        other.refused(&io::ErrorKind::Unsupported.into(), t);
+        assert_eq!(path(false, yes, true, &other, t), Path::SendInput(Why::Incompatible));
+        let mut denied = Claim::default();
+        denied.refused(&io::ErrorKind::PermissionDenied.into(), t);
+        assert_eq!(path(false, yes, true, &denied, t), wait);
         assert_eq!(path(false, yes, true, &failed, t + REOPEN), Path::SendInput(Why::Starting));
     }
 }

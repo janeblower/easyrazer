@@ -23,7 +23,8 @@ pub fn describe(path: KeyPath, installed: bool, keyboard: Option<KeyboardDriver>
             Some(KeyboardDriver::Missing) if installed => ("keyboard.why.noKeyboard", None),
             _ => ("keyboard.why.noDriver", None),
         },
-        KeyPath::SendInput(KeyPathWhy::NeedsAdmin) => ("keyboard.why.needsAdmin", None),
+        KeyPath::SendInput(KeyPathWhy::NeedsService) => ("keyboard.why.needsService", None),
+        KeyPath::SendInput(KeyPathWhy::Incompatible) => ("keyboard.why.incompatible", None),
         KeyPath::SendInput(KeyPathWhy::Error { retry_in }) => ("keyboard.why.error", Some(retry_in.as_secs_f64().ceil() as u64)),
         KeyPath::SendInput(KeyPathWhy::Starting) => ("keyboard.why.starting", None),
     };
@@ -95,7 +96,8 @@ mod tests {
     #[test]
     fn other_reasons_have_their_texts() {
         let why = |w| describe(send(w), true, None).why;
-        assert_eq!(why(KeyPathWhy::NeedsAdmin), Some("keyboard.why.needsAdmin"));
+        assert_eq!(why(KeyPathWhy::NeedsService), Some("keyboard.why.needsService"));
+        assert_eq!(why(KeyPathWhy::Incompatible), Some("keyboard.why.incompatible"));
         assert_eq!(why(KeyPathWhy::Starting), Some("keyboard.why.starting"));
         assert_eq!(why(KeyPathWhy::Checking), Some("keyboard.why.checking"));
     }

@@ -281,8 +281,10 @@ pub enum KeyPathWhy {
     /// The first status check has not answered yet.
     Checking,
     NotInstalled,
-    /// The driver is there, but only an elevated process may claim it.
-    NeedsAdmin,
+    /// The driver is there, but only the service, running as SYSTEM, may claim it.
+    NeedsService,
+    /// The installed driver speaks a protocol this EasyRazer does not.
+    Incompatible,
     /// A claim failed or the driver did; the next try is in `retry_in`.
     Error {
         retry_in: Duration,

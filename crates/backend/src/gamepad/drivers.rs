@@ -215,7 +215,8 @@ mod tests {
         let manifest = include_str!("../../Cargo.toml");
         let sum = manifest.lines().find_map(|l| l.strip_prefix("drivers-sha256 = \"")?.strip_suffix('"')).unwrap();
         assert!(sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{sum}");
-        assert!(manifest.lines().any(|l| l.starts_with("hidshim = ") && l.contains("tag = ")));
+        let tag = manifest.lines().find_map(|l| l.strip_prefix("hidshim = ")?.split("tag = \"").nth(1)?.split('"').next()).unwrap();
+        assert!(tag.starts_with("1."), "the SDK is pinned to the major whose drivers and protocol this build speaks: {tag}");
     }
 
     #[test]
