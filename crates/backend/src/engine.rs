@@ -242,7 +242,7 @@ fn open_keyboard(engine: Arc<Mutex<Engine>>, stop: Arc<AtomicBool>, sink: Sink, 
     let (finished, done) = mpsc::channel::<()>();
     std::thread::spawn(move || {
         let _finished = finished;
-        if !hidout::elevated() {
+        if !hidout::system() {
             out.tried();
             return sink(Output::KeyboardDriver);
         }

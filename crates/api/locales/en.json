@@ -120,7 +120,7 @@
       "noDriver": "Install the hidshim driver to type through it.",
       "noKeyboard": "The virtual keyboard is not installed. Install it in the driver block below.",
       "incompatible": "The installed keyboard driver is not compatible with this EasyRazer. Update EasyRazer or reinstall its drivers.",
-      "needsAdmin": "Run EasyRazer as administrator to type through the driver.",
+      "needsService": "The virtual keyboard is available only through the EasyRazer service. Start the service instead of running with --console.",
       "error": "The driver failed. Trying again in {seconds} s.",
       "starting": "Connecting to the driver…"
     }
