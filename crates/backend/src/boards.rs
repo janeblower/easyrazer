@@ -164,6 +164,15 @@ impl Boards {
         (out, changed)
     }
 
+    /// `Device::guard_mode` on every board not busy with a command.
+    pub fn guard_modes(&self) {
+        for (_, d) in self.all() {
+            if let Some(mut dev) = try_guard(&d) {
+                dev.guard_mode();
+            }
+        }
+    }
+
     fn is_connected(&self, id: &str) -> bool {
         guard(&self.boards).get(id).is_some_and(|b| b.connected)
     }

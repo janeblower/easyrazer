@@ -71,8 +71,9 @@ pub struct Device {
     engine: Option<EngineHandle>,
     /// Injected keys cannot reach the focused window, so the firmware types meanwhile.
     blocked: bool,
-    /// The last engine started could not keep other processes off the depth reports.
-    depth_shared: bool,
+    /// The depth collection, held from attach so nobody else reads it while no engine runs;
+    /// let go while Synapse runs.
+    depth: Option<Arc<hid::HidFile>>,
     /// The user turned the gamepad on, which may ask for elevation to bring the pad back.
     gamepad_requested: bool,
     gamepad: Arc<Mutex<crate::gamepad::Runtime>>,
@@ -112,7 +113,7 @@ impl Device {
             restore_error: None,
             engine: None,
             blocked: BLOCKED.load(Ordering::Relaxed),
-            depth_shared: false,
+            depth: None,
             gamepad_requested: false,
             gamepad: Arc::new(Mutex::new(crate::gamepad::Runtime::new())),
             ram: None,
@@ -140,6 +141,7 @@ impl Device {
         let _ = self.api.refresh_devices();
         self.menu = MenuListener::start(&self.api, &unit, self.sink.clone().unwrap()).ok();
         self.unit = Some(unit);
+        self.hold_depth();
         if !self.synapse {
             self.reload();
         }
@@ -147,6 +149,7 @@ impl Device {
 
     fn detach(&mut self) {
         self.engine = None;
+        self.depth = None;
         self.gamepad.lock().unwrap_or_else(|e| e.into_inner()).stop();
         self.menu = None;
         self.ram = None;
@@ -398,6 +401,7 @@ impl Device {
             self.synced = false;
             self.reload();
         }
+        self.hold_depth();
         if self.control.is_none() {
             let error = self.restore_error.take();
             let driver_mode = self.data().driver_mode;
@@ -421,7 +425,7 @@ impl Device {
             self.ram = None;
             self.restore();
         }
-        let depth_shared = self.depth_shared && self.data().driver_mode;
+        let depth_shared = !self.depth_exclusive() && self.data().driver_mode;
         let untrusted = self.data().loaded_profile().is_some_and(|p| p.untrusted);
         Status { id: self.id.clone(), device: true, synapse, driver_mode: self.data().driver_mode, profile, profile_name, model, verified, analog, error, depth_shared, untrusted }
     }
@@ -1080,8 +1084,7 @@ impl Device {
         if self.engine.as_ref().is_some_and(|e| !e.alive()) {
             self.engine = None;
         }
-        let unshared = self.engine.as_ref().map_or(!self.depth_shared, EngineHandle::depth_exclusive);
-        if parked() || self.synapse || self.input_blocked() || !self.data().driver_mode || !self.may_write() || !depth_allowed(unshared, privileged()) {
+        if parked() || self.synapse || self.input_blocked() || !self.data().driver_mode || !self.may_write() || !depth_allowed(self.depth_exclusive(), plain()) {
             self.stop_engine();
             return;
         }
@@ -1101,18 +1104,10 @@ impl Device {
         let Some(sink) = self.sink.clone() else { return };
         let (t, _) = self.control.as_ref().unwrap();
         // Readers first: if they cannot open, the keyboard never leaves hardware mode.
-        let opened = EngineHandle::start(&self.api, self.unit.as_ref().unwrap(), cfg, sink, (profile, gamepad, request), self.gamepad.clone());
-        if let Ok(h) = &opened {
-            self.depth_shared = !h.depth_exclusive();
-            if !depth_allowed(h.depth_exclusive(), privileged()) {
-                // Dropping the engine stops its readers; the keyboard never left hardware mode.
-                drop(opened);
-                self.gamepad.lock().unwrap_or_else(|e| e.into_inner()).stop();
-                self.gamepad_requested |= request;
-                return;
-            }
-        }
-        let started = opened.and_then(|h| control::set_driver_mode(t).map(|()| h).map_err(|e| e.to_string()));
+        let depth = self.depth.clone().ok_or_else(|| self.msg("backend.depthUnavailable"));
+        let started = depth
+            .and_then(|depth| EngineHandle::start(&self.api, self.unit.as_ref().unwrap(), depth, cfg, sink, (profile, gamepad, request), self.gamepad.clone()))
+            .and_then(|h| control::set_driver_mode(t).map(|()| h).map_err(|e| e.to_string()));
         match started {
             Ok(h) => {
                 self.engine = Some(h);
@@ -1130,6 +1125,60 @@ impl Device {
                 self.restore_error = Some(i18n::tf(&self.lang(), "backend.engine", &[("error", &e)]));
                 wake::retry();
             }
+        }
+    }
+
+    /// Whether nobody else can read the depth reports: the device holds them exclusively.
+    fn depth_exclusive(&self) -> bool {
+        self.depth.as_ref().is_some_and(|d| d.share() == hid::Share::Exclusive)
+    }
+
+    /// Holds the depth collection while connected and Synapse is away, which may want it.
+    /// Held shared, it is let go and opened again while no engine reads it, in case whoever
+    /// else had it is gone.
+    fn hold_depth(&mut self) {
+        if self.control.is_none() || self.synapse {
+            self.depth = None;
+            return;
+        }
+        if self.engine.is_some() || self.depth_exclusive() {
+            return;
+        }
+        self.depth = None;
+        let Some(unit) = &self.unit else { return };
+        match engine::open_depth(&self.api, unit) {
+            Ok(d) => self.depth = Some(Arc::new(d)),
+            Err(e) => self.log.note("depth collection", &[], Some(e)),
+        }
+    }
+
+    /// Run often between watcher steps. Where another process may switch the keyboard to
+    /// driver mode and read the depth (this device does not hold it exclusively, or the
+    /// context is privileged), driver mode without our engine goes back to hardware mode at
+    /// once. An engine reading shared depth stops as soon as the watcher sees a privileged
+    /// context.
+    pub fn guard_mode(&mut self) {
+        let Some((t, _)) = &self.control else { return };
+        if self.synapse {
+            return;
+        }
+        if self.engine.is_some() {
+            if !depth_allowed(self.depth_exclusive(), plain()) {
+                self.stop_engine();
+                wake::wake();
+            }
+            return;
+        }
+        if !guard_needed(t.inner().share(), self.depth_exclusive(), privileged()) {
+            return;
+        }
+        if self.poll_mode() == Some(control::MODE_DRIVER) {
+            let Some((t, _)) = &self.control else { return };
+            let back = control::set_hardware_mode(t);
+            self.log.note("driver mode not ours, hardware mode", &[], back.as_ref().err().map(ToString::to_string));
+            self.ram = None;
+            // The next step loads the profile again: the firmware drops it on a mode switch.
+            wake::wake();
         }
     }
 
@@ -1325,6 +1374,13 @@ fn should_release_driver_mode(synapse: bool, mode: Option<u8>, engine: bool) -> 
 /// cannot open one held exclusively, and once it is gone a shared one may become exclusive.
 fn reopen_control(share: hid::Share, synapse: bool) -> bool {
     (share == hid::Share::Exclusive) == synapse
+}
+
+/// Whether driver mode without our engine must be undone at once: another process can switch
+/// modes through a shared control interface, and then read depth we do not hold exclusively,
+/// or, in a privileged context, anything a mistake would expose.
+fn guard_needed(control: hid::Share, depth_exclusive: bool, privileged: bool) -> bool {
+    control == hid::Share::Shared && (!depth_exclusive || privileged)
 }
 
 /// Depth another process can read alongside is a keylogger in a privileged context, so the
@@ -1675,7 +1731,7 @@ mod tests {
     fn writes_skip_the_synapse_check_when_watching_is_off() {
         let settings = Settings { watch_synapse: false, ..Default::default() };
         let api = HidApi::new().unwrap();
-        let mut d = Device { api, control: None, unit: None, id: None, log: Arc::new(Log::default()), synapse: true, backed_up: BTreeSet::new(), shared: Arc::new(Mutex::new(settings)), data: DeviceData::default(), last_spec: None, restore_error: None, engine: None, blocked: false, depth_shared: false, gamepad_requested: false, gamepad: Arc::new(Mutex::new(crate::gamepad::Runtime::new())), ram: None, startup: None, synced: false, menu: None, sink: None, progress: None, previewed: false, lighting_delegated: false };
+        let mut d = Device { api, control: None, unit: None, id: None, log: Arc::new(Log::default()), synapse: true, backed_up: BTreeSet::new(), shared: Arc::new(Mutex::new(settings)), data: DeviceData::default(), last_spec: None, restore_error: None, engine: None, blocked: false, depth: None, gamepad_requested: false, gamepad: Arc::new(Mutex::new(crate::gamepad::Runtime::new())), ram: None, startup: None, synced: false, menu: None, sink: None, progress: None, previewed: false, lighting_delegated: false };
         assert!(!d.check_synapse());
         assert!(!d.synapse);
     }
@@ -1744,6 +1800,15 @@ mod tests {
         assert_eq!(firmware_pair(&snap(false, &[31, 33], SnapRule::Last)), None);
         assert_eq!(firmware_pair(&snap(true, &[31, 33], SnapRule::Neutral)), None);
         assert_eq!(firmware_pair(&snap(true, &[31], SnapRule::Last)), None);
+    }
+
+    #[test]
+    fn driver_mode_is_guarded_where_another_process_could_read_the_depth() {
+        use hid::Share::{Exclusive, Shared};
+        assert!(guard_needed(Shared, false, false), "someone else holds the depth");
+        assert!(guard_needed(Shared, true, true), "privileged context");
+        assert!(!guard_needed(Shared, true, false));
+        assert!(!guard_needed(Exclusive, false, true), "nobody else can switch modes");
     }
 
     #[test]

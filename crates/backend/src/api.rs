@@ -26,6 +26,10 @@ use crate::engine::{self, Sink};
 use crate::settings::{self, DevPanel, DevTraffic, DevWindow, Settings, Shared};
 use crate::{dev, focus, gamepad, i18n, wake, wheel};
 
+/// How often a keyboard another process may switch to driver mode is looked at: what it would
+/// read of the depth meanwhile is a fraction of a keystroke.
+const GUARD_PERIOD: Duration = Duration::from_millis(40);
+
 pub struct Backend {
     pub settings: Shared,
     pub boards: Boards,
@@ -122,6 +126,14 @@ impl Backend {
         let ready = self.ready.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|_| wait_for_window);
         let me = self.clone();
         std::thread::spawn(move || me.watch(ready));
+        let me = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            while let Some(b) = me.upgrade() {
+                b.boards.guard_modes();
+                drop(b);
+                std::thread::sleep(GUARD_PERIOD);
+            }
+        });
     }
 
     /// Hands the keyboards to their firmware while `parked`, as before anyone logs on at the

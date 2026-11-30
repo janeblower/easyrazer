@@ -38,7 +38,6 @@ pub struct EngineHandle {
     threads: Vec<JoinHandle<()>>,
     sink: Sink,
     out: Arc<Out>,
-    depth_share: Share,
     _opener: Opener,
     _wheel: Wheel,
     _timer: sys::TimerResolution,
@@ -47,6 +46,11 @@ pub struct EngineHandle {
 
 fn lock(e: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
     e.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Opens the depth collection: exclusively where nobody holds it yet.
+pub fn open_depth(api: &HidApi, unit: &Unit) -> Result<HidFile, String> {
+    open(api, unit, &unit.spec.analog.depth.collection, Share::Exclusive)
 }
 
 /// Opens an MI_01 collection for reading: exclusively if `share` asks and nobody holds it.
@@ -105,15 +109,16 @@ impl Drop for MenuListener {
 }
 
 impl EngineHandle {
-    /// Opens the report collections and starts reading; the keyboard only reports once in driver mode.
-    /// `pad` is the gamepad's profile, its config and whether the user just asked for it.
-    pub fn start(api: &HidApi, unit: &Unit, mut cfg: Config, sink: Sink, pad: (u32, crate::gamepad::Config, bool), gamepad: Arc<Mutex<crate::gamepad::Runtime>>) -> Result<Self, String> {
+    /// Starts reading `depth`, which the device holds open, and opens Col04; the keyboard only
+    /// reports once in driver mode. `pad` is the gamepad's profile, its config and whether the
+    /// user just asked for it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(api: &HidApi, unit: &Unit, depth: Arc<HidFile>, mut cfg: Config, sink: Sink, pad: (u32, crate::gamepad::Config, bool), gamepad: Arc<Mutex<crate::gamepad::Runtime>>) -> Result<Self, String> {
         let (profile, gamepad_config, request) = pad;
         let report = &unit.spec.analog.depth;
-        // Depth spells out every key typed: nobody else may read it alongside where that can be had.
-        let depth = open(api, unit, &report.collection, Share::Exclusive)?;
-        let depth_share = depth.share();
-        let razer = open(api, unit, "col04", Share::Shared)?;
+        // Reports queued while no engine read are stale.
+        depth.flush().map_err(|e| e.to_string())?;
+        let razer = Arc::new(open(api, unit, "col04", Share::Shared)?);
         // After the readers: a helper started for an engine that never runs would get no input.
         let mut runtime = gamepad.lock().unwrap_or_else(|e| e.into_inner());
         runtime.configure(profile, gamepad_config, request);
@@ -127,7 +132,7 @@ impl EngineHandle {
         let stop = Arc::new(AtomicBool::new(false));
         let out = Arc::new(Out::default());
         hidout::register(&out, &sink);
-        let spawn = |dev: HidFile, feed: Feed| {
+        let spawn = |dev: Arc<HidFile>, feed: Feed| {
             let (engine, stop, sink, gamepad, out) = (engine.clone(), stop.clone(), sink.clone(), gamepad.clone(), out.clone());
             std::thread::spawn(move || {
                 let _boost = sys::ThreadBoost::apply();
@@ -147,7 +152,7 @@ impl EngineHandle {
         };
         let threads = vec![spawn(depth, Box::new(feed_depth(report.clone(), gamepad.clone()))), spawn(razer, Box::new(feed_razer))];
         let opener = open_keyboard(engine.clone(), stop.clone(), sink.clone(), out.clone());
-        Ok(Self { engine, stop, threads, sink, out, depth_share, _opener: opener, _wheel: Wheel::start(unit), _timer: timer, gamepad })
+        Ok(Self { engine, stop, threads, sink, out, _opener: opener, _wheel: Wheel::start(unit), _timer: timer, gamepad })
     }
 
     /// Stops typing and releases the held keys now; the readers exit only after their current read.
@@ -197,11 +202,6 @@ impl EngineHandle {
     /// The first try to claim the virtual keyboard has not ended yet.
     pub fn claiming(&self) -> bool {
         self.out.trying()
-    }
-
-    /// Whether other processes are kept off the depth reports.
-    pub fn depth_exclusive(&self) -> bool {
-        self.depth_share == Share::Exclusive
     }
 
     /// `false` once a reader lost the keyboard; the handle is then replaced.

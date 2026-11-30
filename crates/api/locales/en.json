@@ -461,6 +461,7 @@
     "busy": "The keyboard is busy, try again",
     "macroUnwritten": "The macro is not in the keyboard: write it in Macros, or write the binding",
     "engine": "Rapid Trigger did not start: {error}",
+    "depthUnavailable": "the key depth collection cannot be opened: another program holds it",
     "profileSlot": "Slot {n}",
     "customNotSaved": "The custom layout cannot be saved to the keyboard",
     "restoreProfile": "Could not load the profile: {error}",
