@@ -41,6 +41,9 @@ pub struct Exported {
     pub continuous: bool,
     #[serde(default, with = "crate::stored::colors")]
     pub custom: Option<BTreeMap<u8, Rgb>>,
+    /// Read from a keyboard and not accepted there: an import does not accept it either.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untrusted: bool,
 }
 
 /// A macro as the file holds it: what is flash state on one keyboard does not travel.
@@ -81,7 +84,7 @@ pub fn export(d: &DeviceData, profile: u32) -> Option<ProfileFile> {
         format: FORMAT,
         pid: format!("{:04X}", d.pid),
         model: devices::by_pid(d.pid).map(|s| s.name.clone()).unwrap_or_default(),
-        profile: Exported { name: p.name.clone(), data: p.data.clone(), rapid: p.rapid.clone(), snap_tap: p.snap_tap.clone(), gamepad: p.gamepad.clone(), continuous: p.continuous, custom: p.custom.clone() },
+        profile: Exported { name: p.name.clone(), data: p.data.clone(), rapid: p.rapid.clone(), snap_tap: p.snap_tap.clone(), gamepad: p.gamepad.clone(), continuous: p.continuous, custom: p.custom.clone(), untrusted: p.untrusted },
         macros,
     })
 }
@@ -129,7 +132,7 @@ pub fn import(d: &mut DeviceData, f: ProfileFile) -> Result<Imported, Refused> {
         }
         has
     };
-    let Exported { name, mut data, mut rapid, mut snap_tap, mut gamepad, continuous, mut custom } = f.profile;
+    let Exported { name, mut data, mut rapid, mut snap_tap, mut gamepad, continuous, mut custom, untrusted } = f.profile;
     gamepad.validate_depth().map_err(Refused::Broken)?;
 
     let rescale = source != d.pid;
@@ -168,7 +171,7 @@ pub fn import(d: &mut DeviceData, f: ProfileFile) -> Result<Imported, Refused> {
 
     let name = profiles::free_name(d, &name, |n| if n == 1 { String::new() } else { format!(" ({n})") });
     let id = d.new_profile_id();
-    d.profiles.push(Profile { id, name: name.clone(), slot: None, data, rapid, snap_tap, gamepad, continuous, custom, untrusted: false });
+    d.profiles.push(Profile { id, name: name.clone(), slot: None, data, rapid, snap_tap, gamepad, continuous, custom, untrusted });
     d.macros = library;
     Ok(Imported { id, name, dropped: dropped.len() })
 }
@@ -218,6 +221,19 @@ mod tests {
         assert_eq!(imported.dropped, 1);
         let old = text.replace(&format!(",\"gamepad\":{}", serde_json::to_string(&config).unwrap()), "");
         assert_eq!(parse(&old).unwrap().profile.gamepad, crate::gamepad::Config::default());
+    }
+
+    #[test]
+    fn a_profile_not_accepted_stays_so_through_a_file() {
+        let mut d = board(0x0266);
+        let p = with_profile(&mut d, "Read", &[(1, key(100, None))], &[]);
+        let trusted = serde_json::to_string(&export(&d, p).unwrap()).unwrap();
+        assert!(!trusted.contains("untrusted"));
+        d.profiles[0].untrusted = true;
+        let text = serde_json::to_string(&export(&d, p).unwrap()).unwrap();
+        let mut target = board(0x0266);
+        let imported = import(&mut target, parse(&text).unwrap()).unwrap();
+        assert!(target.profile(imported.id).unwrap().untrusted);
     }
 
     #[test]

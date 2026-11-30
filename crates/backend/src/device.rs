@@ -860,23 +860,32 @@ impl Device {
     /// mouse buttons and macros give way to the keys themselves, also in its slot.
     pub fn trust_profile(&mut self, id: u32, accept: bool) -> Result<(), String> {
         let missing = format!("no profile {id}");
-        let p = self.data_mut()?.profiles.iter_mut().find(|p| p.id == id).ok_or(missing)?;
+        let p = self.data().profile(id).ok_or(missing)?;
         if !p.untrusted {
             return Ok(());
         }
+        // The slot keeps what was read until it is written, so without the keyboard the profile
+        // stays as it is: remaps restrained, flag up.
+        if !accept && p.slot.is_some() && self.connect().is_none() {
+            return Err(self.msg("backend.noKeyboard"));
+        }
+        let p = self.data_mut()?.profiles.iter_mut().find(|p| p.id == id).expect("looked up above");
+        let slot = p.slot;
         if !accept {
             p.data = distrust::restrained(&p.data);
         }
-        p.untrusted = false;
-        let slot = p.slot;
+        self.save()?;
+        if !accept && slot.is_some() {
+            self.write_profile(id)?;
+        }
+        if let Some(p) = self.data_mut()?.profiles.iter_mut().find(|p| p.id == id) {
+            p.untrusted = false;
+        }
         self.save()?;
         if self.data().loaded == Some(id) {
             self.restore();
         }
         self.sync_engine();
-        if !accept && slot.is_some() && self.control.is_some() {
-            self.write_profile(id)?;
-        }
         Ok(())
     }
 
@@ -1624,6 +1633,18 @@ mod tests {
         assert_eq!(binding::decode(reset.data.normal[&A].fn_id, &reset.data.normal[&A].fn_data), Some(binding::factory(A)));
         assert_eq!(reset.data.normal[&A].thr_low, 40);
         assert!(!settings::lock(&shared).devices["K"].profile(2).unwrap().untrusted, "saved");
+    }
+
+    #[test]
+    fn writing_from_the_settings_needs_the_keyboard_when_the_profile_has_a_slot() {
+        let shared: Shared = Default::default();
+        let mut data = DeviceData { pid: 0x0266, loaded: Some(1), ..Default::default() };
+        data.profiles.push(Profile { id: 1, slot: Some(1), untrusted: true, ..Default::default() });
+        settings::lock(&shared).devices.insert("K".into(), data);
+        let mut d = Device::new(shared).unwrap();
+        d.offline("K");
+        assert!(d.trust_profile(1, false).is_err());
+        assert!(d.data().profile(1).unwrap().untrusted, "the slot still holds what was read");
     }
 
     #[test]
