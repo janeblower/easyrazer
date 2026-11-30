@@ -279,6 +279,10 @@ fn serve(
     let launcher = Arc::new(Launcher::new(&exe));
     // A console run is in a user's session and types and watches the wheel itself.
     let watchers = (!console).then(|| Arc::new(Watchers::new(&exe)));
+    if let Some(w) = &watchers {
+        let w = Arc::downgrade(w);
+        live.watch_with(move || w.upgrade().is_none_or(|w| w.secure_desktop()));
+    }
     let trays = watchers
         .as_ref()
         .map(|w| Trays::new(&exe, backend.clone(), live.clone(), w.clone()));

@@ -439,6 +439,8 @@
     "forgetConfirm": "Forget {name}? Its profiles and macros are deleted from the app."
   },
   "status": {
+    "untrusted": "Profile “{profile}” was read from the keyboard: its remaps, mouse buttons and macros do not run until you accept them. Any program can change what the keyboard stores.",
+    "depthShared": "Connected: {model}. Another program reads the key depth too, so in UAC prompts and administrator windows the keyboard runs in hardware mode. Close the program that holds the keyboard.",
     "offline": "{name} is not connected — only profiles are available",
     "searching": "Looking for the keyboard…",
     "synapse": "Synapse (RazerAppEngine) is running. Close it, including its tray icon, or it will overwrite the settings.",
@@ -459,6 +461,7 @@
     "busy": "The keyboard is busy, try again",
     "macroUnwritten": "The macro is not in the keyboard: write it in Macros, or write the binding",
     "engine": "Rapid Trigger did not start: {error}",
+    "depthUnavailable": "the key depth collection cannot be opened: another program holds it",
     "profileSlot": "Slot {n}",
     "customNotSaved": "The custom layout cannot be saved to the keyboard",
     "restoreProfile": "Could not load the profile: {error}",
@@ -471,6 +474,15 @@
     "unverifiedFlash": "{model} has not been checked on hardware: its memory is not written yet"
   },
   "profiles": {
+    "trust": {
+      "title": "Run “{name}” as read from the keyboard?",
+      "text": "Any program on this computer can change what the keyboard stores, so a remap or macro there may type what you never pressed, also in administrator windows. Accept only if you set it up yourself, in EasyRazer or Synapse.",
+      "accept": "Accept from keyboard",
+      "list": "Accepting lets these run:",
+      "nothing": "Nothing in it types other than its keys.",
+      "macro": "macro “{name}”, {steps} steps",
+      "reset": "Write from settings"
+    },
     "new": "New profile",
     "copy": "{name} (copy)",
     "copyN": "{name} (copy {n})",

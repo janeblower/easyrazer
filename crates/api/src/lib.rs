@@ -396,6 +396,8 @@ mod reply_tests {
                 firmware_rapid: false,
             }),
             error: Some("x".into()),
+            depth_shared: true,
+            untrusted: true,
         }
     }
 

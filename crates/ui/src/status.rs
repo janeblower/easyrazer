@@ -50,6 +50,12 @@ pub fn line(lang: &str, i: &Input) -> (Kind, String) {
         return (Kind::Warn, t("status.notFound"));
     }
     let profile = s.profile_name.as_deref().unwrap_or("?");
+    if s.untrusted {
+        return (Kind::Warn, tf("status.untrusted", &[("profile", profile)]));
+    }
+    if s.depth_shared {
+        return (Kind::Warn, tf("status.depthShared", &[("model", model)]));
+    }
     if !s.verified {
         return (Kind::Warn, tf("status.unverified", &[("model", model), ("profile", profile)]));
     }
@@ -72,6 +78,8 @@ mod tests {
             verified: true,
             analog: None,
             error: None,
+            depth_shared: false,
+            untrusted: false,
         }
     }
 
@@ -114,6 +122,24 @@ mod tests {
         let s = status(false, None);
         let i = Input { unsupported: Some(0x2a5), ..input(Some(&s)) };
         assert!(line("en", &i).1.contains("PID 02A5"));
+    }
+
+    #[test]
+    fn depth_read_by_another_program_is_a_warning() {
+        let mut s = status(true, Some("Kb"));
+        s.depth_shared = true;
+        let (kind, text) = line("en", &input(Some(&s)));
+        assert_eq!(kind, Kind::Warn);
+        assert!(text.contains("Kb") && text.contains("depth"));
+    }
+
+    #[test]
+    fn a_profile_read_from_the_keyboard_asks_to_be_settled() {
+        let mut s = status(true, Some("Kb"));
+        s.untrusted = true;
+        let (kind, text) = line("en", &input(Some(&s)));
+        assert_eq!(kind, Kind::Warn);
+        assert!(text.contains("Games"));
     }
 
     #[test]

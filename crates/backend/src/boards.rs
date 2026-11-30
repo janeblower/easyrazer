@@ -164,6 +164,15 @@ impl Boards {
         (out, changed)
     }
 
+    /// `Device::guard_mode` on every board not busy with a command.
+    pub fn guard_modes(&self) {
+        for (_, d) in self.all() {
+            if let Some(mut dev) = try_guard(&d) {
+                dev.guard_mode();
+            }
+        }
+    }
+
     fn is_connected(&self, id: &str) -> bool {
         guard(&self.boards).get(id).is_some_and(|b| b.connected)
     }
@@ -179,7 +188,9 @@ impl Boards {
         twins.retain(|c, id| self.is_connected(id) && units.iter().any(|u| u.container.as_ref() == Some(c)));
         for unit in units_to_attach(units, &held, &twins) {
             // A failed serial read would file the keyboard's data under another key; the next poll retries.
-            let Ok(t) = hid::open_control(&api, &unit) else {
+            // Synapse needs the control interface too; otherwise nobody else should have it.
+            let share = if synapse { hid::Share::Shared } else { hid::Share::Exclusive };
+            let Ok(t) = hid::open_control(&api, &unit, share) else {
                 wake::retry();
                 continue;
             };

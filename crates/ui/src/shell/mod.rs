@@ -4,6 +4,7 @@
 mod devices;
 mod profiles;
 
+use easyrazer_api::Api;
 use egui::{CornerRadius, RichText, Stroke, Ui};
 
 use crate::app::{App, Place, Section, Tab};
@@ -118,9 +119,24 @@ fn status_line(app: &mut App, ui: &mut Ui) {
         ui.set_min_width(ui.available_width());
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 34.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| actions(app, ui));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                untrusted(app, ui);
+                actions(app, ui);
+            });
         });
     });
+}
+
+/// A profile read from the keyboard: run it as read after a question, or put the keys back.
+fn untrusted(app: &mut App, ui: &mut Ui) {
+    let Some(profile) = app.status.as_ref().filter(|s| s.untrusted && s.device).and_then(|s| s.profile) else { return };
+    let idle = !app.busy;
+    if widgets::button(ui, app.t("profiles.trust.accept"), idle).clicked() {
+        app.dialogs.push(Dialog::TrustProfile(profile));
+    }
+    if widgets::primary(ui, app.t("profiles.trust.reset"), idle).clicked() {
+        app.profile_op(move |b, kb| b.trust_profile(kb, profile, false));
+    }
 }
 
 /// Revert and Apply work on the drafts of every tab; Write puts the applied state into the flash.

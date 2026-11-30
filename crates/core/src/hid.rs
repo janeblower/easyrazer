@@ -1,8 +1,13 @@
-//! [`Transport`] over `hidapi`, for any keyboard with an embedded description.
+//! [`Transport`] over the control interface of any keyboard with an embedded description.
+
+use std::sync::{Mutex, TryLockError};
+use std::time::{Duration, Instant};
 
 use hidapi::{HidApi, HidDevice};
 
 use crate::devices::{self, DeviceSpec};
+pub use crate::hidfile::{HidFile, Share};
+use crate::hidfile::{get_feature, send_feature};
 use crate::transport::{Error, Report, Transport};
 
 pub const VID: u16 = 0x1532;
@@ -12,21 +17,25 @@ const USAGE_KEYBOARD: u16 = 0x06;
 const USAGE_PAGE_LAMP_ARRAY: u16 = 0x59;
 
 pub struct HidTransport {
-    dev: HidDevice,
+    file: HidFile,
     tid: u8,
+}
+
+impl HidTransport {
+    /// Whether other processes are kept off the interface. Some models put it on a collection
+    /// Windows itself keeps open, so it never is there.
+    pub fn share(&self) -> Share {
+        self.file.share()
+    }
 }
 
 impl Transport for HidTransport {
     fn send_feature(&self, report: &Report) -> Result<(), Error> {
-        self.dev.send_feature_report(report).map_err(io)
+        send_feature(self.file.raw(), self.file.feature_len(), report).map_err(io)
     }
 
     fn get_feature(&self, report: &mut Report) -> Result<(), Error> {
-        let n = self.dev.get_feature_report(report).map_err(io)?;
-        if n < report.len() {
-            return Err(Error::Io(format!("short report ({n} bytes)")));
-        }
-        Ok(())
+        get_feature(self.file.raw(), self.file.feature_len(), report).map_err(io)
     }
 
     fn tid(&self) -> u8 {
@@ -34,7 +43,67 @@ impl Transport for HidTransport {
     }
 }
 
-fn io(e: hidapi::HidError) -> Error {
+impl Drop for HidTransport {
+    fn drop(&mut self) {
+        let raw = self.file.raw() as usize;
+        controls().retain(|b| b.handle != raw);
+    }
+}
+
+/// Control interfaces open in this process, so a dying one can hand its keyboards back to the
+/// firmware through them: an exclusive one cannot be opened a second time.
+static CONTROLS: Mutex<Vec<Borrowed>> = Mutex::new(Vec::new());
+
+/// How long a dying process waits for another thread to finish opening or closing one.
+const CONTROLS_WAIT: Duration = Duration::from_millis(200);
+
+fn controls() -> std::sync::MutexGuard<'static, Vec<Borrowed>> {
+    CONTROLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A control interface another owner keeps open; see [`with_open_controls`].
+pub struct Borrowed {
+    handle: usize,
+    tid: u8,
+    feature_len: usize,
+}
+
+impl Transport for Borrowed {
+    fn send_feature(&self, report: &Report) -> Result<(), Error> {
+        send_feature(self.handle as _, self.feature_len, report).map_err(io)
+    }
+
+    fn get_feature(&self, report: &mut Report) -> Result<(), Error> {
+        get_feature(self.handle as _, self.feature_len, report).map_err(io)
+    }
+
+    fn tid(&self) -> u8 {
+        self.tid
+    }
+}
+
+/// Calls `f` with every control interface this process holds open; the handles stay open
+/// throughout. Waits a moment for a thread opening or closing one, but not forever: the caller
+/// may be that thread, panicking. `false` when it gave up.
+pub fn with_open_controls(mut f: impl FnMut(&Borrowed)) -> bool {
+    let start = Instant::now();
+    let open = loop {
+        match CONTROLS.try_lock() {
+            Ok(open) => break open,
+            Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+            Err(TryLockError::WouldBlock) if start.elapsed() < CONTROLS_WAIT => std::thread::sleep(Duration::from_millis(5)),
+            Err(TryLockError::WouldBlock) => return false,
+        }
+    };
+    open.iter().for_each(&mut f);
+    true
+}
+
+fn io(e: std::io::Error) -> Error {
+    Error::Io(e.to_string())
+}
+
+fn hidapi_io(e: hidapi::HidError) -> Error {
     Error::Io(e.to_string())
 }
 
@@ -74,11 +143,21 @@ pub fn interfaces<'a>(api: &'a HidApi, unit: &'a Unit) -> impl Iterator<Item = &
     api.device_list().filter(move |d| d.vendor_id() == VID && unit.owns(d.product_id(), container_id(d.path()).as_deref()))
 }
 
-pub fn open_control(api: &HidApi, unit: &Unit) -> Result<HidTransport, Error> {
+/// Opens the control interface exclusively where nobody else holds it, shared otherwise or
+/// when `share` says so (to leave it to Synapse).
+pub fn open_control(api: &HidApi, unit: &Unit, share: Share) -> Result<HidTransport, Error> {
     let info = interfaces(api, unit)
         .find(|d| d.interface_number() == unit.spec.control_interface)
         .ok_or_else(|| Error::Io("control interface not found".into()))?;
-    Ok(HidTransport { dev: info.open_device(api).map_err(io)?, tid: unit.spec.tid })
+    let file = match share {
+        Share::Exclusive => HidFile::open(info.path(), false),
+        Share::Shared => HidFile::open_as(info.path(), Share::Shared, false),
+    }
+    .map_err(io)?;
+    let mut open = controls();
+    open.push(Borrowed { handle: file.raw() as usize, tid: unit.spec.tid, feature_len: file.feature_len() });
+    drop(open);
+    Ok(HidTransport { file, tid: unit.spec.tid })
 }
 
 /// PID of a connected Razer keyboard we have no description for.
@@ -98,14 +177,14 @@ pub fn unsupported_keyboard(api: &HidApi) -> Option<u16> {
 pub fn set_autonomous(api: &HidApi, unit: &Unit, on: bool) -> Result<(), Error> {
     let d = unit.spec;
     let report = d.lamp_array.as_ref().ok_or_else(|| Error::Io(format!("{}: no LampArray", d.name)))?.control_report;
-    open_lamp_array(api, unit)?.send_feature_report(&[report, on as u8]).map_err(io)
+    open_lamp_array(api, unit)?.send_feature_report(&[report, on as u8]).map_err(hidapi_io)
 }
 
 pub fn open_lamp_array(api: &HidApi, unit: &Unit) -> Result<HidDevice, Error> {
     let info = interfaces(api, unit)
         .find(|i| i.usage_page() == USAGE_PAGE_LAMP_ARRAY)
         .ok_or_else(|| Error::Io("LampArray collection not found".into()))?;
-    info.open_device(api).map_err(io)
+    info.open_device(api).map_err(hidapi_io)
 }
 
 /// The ContainerId Windows gives every interface of one USB device; `None` where it cannot be read.
@@ -193,6 +272,38 @@ mod tests {
         assert!(u.owns(V2, Some("A")));
         assert!(!u.owns(V2, Some("B")));
         assert!(!u.owns(0x02A6, Some("A")));
+    }
+
+    #[test]
+    #[ignore = "needs the keyboard connected"]
+    fn the_control_interface_opens_shared_where_windows_holds_it() {
+        let api = HidApi::new().unwrap();
+        let unit = units(&api).into_iter().next().expect("a keyboard");
+        let t = open_control(&api, &unit, Share::Exclusive).unwrap();
+        eprintln!("{}: control interface {:?}", unit.spec.name, t.share());
+        assert!(!crate::control::serial(&t).unwrap().is_empty());
+        let mut seen = 0;
+        assert!(with_open_controls(|b| seen += usize::from(crate::control::serial(b).is_ok())));
+        assert_eq!(seen, 1);
+        drop(t);
+        assert!(with_open_controls(|_| panic!("closed interfaces are forgotten")));
+    }
+
+    #[test]
+    #[ignore = "needs the keyboard connected and nothing else reading its depth"]
+    fn depth_opens_exclusively_and_keeps_others_out() {
+        let api = HidApi::new().unwrap();
+        let unit = units(&api).into_iter().next().expect("a keyboard");
+        let col = unit.spec.analog.depth.collection.clone();
+        let info = interfaces(&api, &unit).find(|d| d.interface_number() == 1 && d.path().to_string_lossy().to_lowercase().contains(&col)).unwrap();
+        let file = HidFile::open(info.path(), true).unwrap();
+        assert_eq!(file.share(), Share::Exclusive);
+        assert!(HidFile::open_as(info.path(), Share::Shared, true).is_err());
+        // In hardware mode the keyboard sends no depth, so the read times out and stays pending.
+        assert_eq!(file.read_timeout(&mut [0; 64], 50).unwrap(), 0);
+        assert_eq!(file.read_timeout(&mut [0; 64], 0).unwrap(), 0);
+        drop(file);
+        assert_eq!(HidFile::open(info.path(), true).unwrap().share(), Share::Exclusive);
     }
 
     #[test]

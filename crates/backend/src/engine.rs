@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use hidapi::{HidApi, HidDevice};
-use razer_core::hid::{self, Unit};
+use hidapi::HidApi;
+use razer_core::hid::{self, HidFile, Share, Unit};
 use razer_core::profiles;
 use razer_core::analog::DepthReport;
 use razer_core::rapid::{self, Config, Engine, Media, Output};
@@ -48,12 +48,21 @@ fn lock(e: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
     e.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn open(api: &HidApi, unit: &Unit, col: &str) -> Result<HidDevice, String> {
-    hid::interfaces(api, unit)
+/// Opens the depth collection: exclusively where nobody holds it yet.
+pub fn open_depth(api: &HidApi, unit: &Unit) -> Result<HidFile, String> {
+    open(api, unit, &unit.spec.analog.depth.collection, Share::Exclusive)
+}
+
+/// Opens an MI_01 collection for reading: exclusively if `share` asks and nobody holds it.
+fn open(api: &HidApi, unit: &Unit, col: &str, share: Share) -> Result<HidFile, String> {
+    let info = hid::interfaces(api, unit)
         .find(|d| d.interface_number() == 1 && d.path().to_string_lossy().to_lowercase().contains(col))
-        .ok_or_else(|| format!("MI_01 {col} not found"))?
-        .open_device(api)
-        .map_err(|e| e.to_string())
+        .ok_or_else(|| format!("MI_01 {col} not found"))?;
+    match share {
+        Share::Exclusive => HidFile::open(info.path(), true),
+        Share::Shared => HidFile::open_as(info.path(), Share::Shared, true),
+    }
+    .map_err(|e| e.to_string())
 }
 
 /// Reads Col04 outside driver mode: Fn+Menu then reports `NEXT_PROFILE_CODE` instead of switching slots.
@@ -65,7 +74,8 @@ pub struct MenuListener {
 impl MenuListener {
     /// Opens Col04 and reports each Fn+Menu press to `sink` until dropped.
     pub fn start(api: &HidApi, unit: &Unit, sink: Sink) -> Result<Self, String> {
-        let dev = open(api, unit, "col04")?;
+        // Shared: the engine opens it too while this listener lives.
+        let dev = open(api, unit, "col04", Share::Shared)?;
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let thread = std::thread::spawn(move || {
@@ -99,13 +109,16 @@ impl Drop for MenuListener {
 }
 
 impl EngineHandle {
-    /// Opens the report collections and starts reading; the keyboard only reports once in driver mode.
-    /// `pad` is the gamepad's profile, its config and whether the user just asked for it.
-    pub fn start(api: &HidApi, unit: &Unit, mut cfg: Config, sink: Sink, pad: (u32, crate::gamepad::Config, bool), gamepad: Arc<Mutex<crate::gamepad::Runtime>>) -> Result<Self, String> {
+    /// Starts reading `depth`, which the device holds open, and opens Col04; the keyboard only
+    /// reports once in driver mode. `pad` is the gamepad's profile, its config and whether the
+    /// user just asked for it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(api: &HidApi, unit: &Unit, depth: Arc<HidFile>, mut cfg: Config, sink: Sink, pad: (u32, crate::gamepad::Config, bool), gamepad: Arc<Mutex<crate::gamepad::Runtime>>) -> Result<Self, String> {
         let (profile, gamepad_config, request) = pad;
         let report = &unit.spec.analog.depth;
-        let depth = open(api, unit, &report.collection)?;
-        let razer = open(api, unit, "col04")?;
+        // Reports queued while no engine read are stale.
+        depth.flush().map_err(|e| e.to_string())?;
+        let razer = Arc::new(open(api, unit, "col04", Share::Shared)?);
         // After the readers: a helper started for an engine that never runs would get no input.
         let mut runtime = gamepad.lock().unwrap_or_else(|e| e.into_inner());
         runtime.configure(profile, gamepad_config, request);
@@ -119,7 +132,7 @@ impl EngineHandle {
         let stop = Arc::new(AtomicBool::new(false));
         let out = Arc::new(Out::default());
         hidout::register(&out, &sink);
-        let spawn = |dev: HidDevice, feed: Feed| {
+        let spawn = |dev: Arc<HidFile>, feed: Feed| {
             let (engine, stop, sink, gamepad, out) = (engine.clone(), stop.clone(), sink.clone(), gamepad.clone(), out.clone());
             std::thread::spawn(move || {
                 let _boost = sys::ThreadBoost::apply();
@@ -301,7 +314,7 @@ fn feed_razer(e: &mut Engine, report: &[u8], _: Instant) -> Vec<Output> {
     rapid::parse_razer(report).map_or_else(Vec::new, |c| e.feed_razer(&c))
 }
 
-fn read(dev: &HidDevice, engine: &Mutex<Engine>, stop: &AtomicBool, sink: &Sink, out: &Out, feed: Feed) {
+fn read(dev: &HidFile, engine: &Mutex<Engine>, stop: &AtomicBool, sink: &Sink, out: &Out, feed: Feed) {
     let mut buf = [0u8; 64];
     while !stop.load(Ordering::SeqCst) {
         let wait = lock(engine).deadline().map_or(POLL, |d| d.saturating_duration_since(Instant::now()).min(POLL));

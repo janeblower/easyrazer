@@ -21,6 +21,7 @@ use razer_core::profiles::{self as slots, RawKey, Snapshot};
 use razer_core::layout::{self, Board};
 use razer_core::{control, trigger};
 
+use crate::distrust;
 use crate::dynamic_lighting;
 use crate::engine::{self, EngineHandle, MenuListener, Sink};
 use crate::i18n;
@@ -70,6 +71,9 @@ pub struct Device {
     engine: Option<EngineHandle>,
     /// Injected keys cannot reach the focused window, so the firmware types meanwhile.
     blocked: bool,
+    /// The depth collection, held from attach so nobody else reads it while no engine runs;
+    /// let go while Synapse runs.
+    depth: Option<Arc<hid::HidFile>>,
     /// The user turned the gamepad on, which may ask for elevation to bring the pad back.
     gamepad_requested: bool,
     gamepad: Arc<Mutex<crate::gamepad::Runtime>>,
@@ -109,6 +113,7 @@ impl Device {
             restore_error: None,
             engine: None,
             blocked: BLOCKED.load(Ordering::Relaxed),
+            depth: None,
             gamepad_requested: false,
             gamepad: Arc::new(Mutex::new(crate::gamepad::Runtime::new())),
             ram: None,
@@ -136,6 +141,7 @@ impl Device {
         let _ = self.api.refresh_devices();
         self.menu = MenuListener::start(&self.api, &unit, self.sink.clone().unwrap()).ok();
         self.unit = Some(unit);
+        self.hold_depth();
         if !self.synapse {
             self.reload();
         }
@@ -143,6 +149,7 @@ impl Device {
 
     fn detach(&mut self) {
         self.engine = None;
+        self.depth = None;
         self.gamepad.lock().unwrap_or_else(|e| e.into_inner()).stop();
         self.menu = None;
         self.ram = None;
@@ -384,17 +391,23 @@ impl Device {
         let was = self.synapse;
         self.synapse = synapse;
         self.ensure_connected();
+        // Discovery opens the control interface again, shared while Synapse runs and
+        // exclusively once it is gone.
+        if was != synapse && self.control.as_ref().is_some_and(|(t, _)| reopen_control(t.inner().share(), synapse)) {
+            self.detach();
+        }
         // Synapse overwrites the temporary store; once it is gone, bring the applied look back.
         if was && !synapse && self.control.is_some() {
             self.synced = false;
             self.reload();
         }
+        self.hold_depth();
         if self.control.is_none() {
             let error = self.restore_error.take();
             let driver_mode = self.data().driver_mode;
             let (profile, profile_name) = self.data().loaded_profile().map_or((None, None), |p| (Some(p.id), Some(p.name.clone())));
             let spec = self.last_spec;
-            return Status { id: self.id.clone(), device: false, synapse, driver_mode, profile, profile_name, model: spec.map(|d| d.name.clone()), verified: spec.is_none_or(|d| d.verified), analog: spec.map(|d| AnalogInfo::from(&d.analog)), error };
+            return Status { id: self.id.clone(), device: false, synapse, driver_mode, profile, profile_name, model: spec.map(|d| d.name.clone()), verified: spec.is_none_or(|d| d.verified), analog: spec.map(|d| AnalogInfo::from(&d.analog)), error, depth_shared: false, untrusted: false };
         }
         let (profile, profile_name) = match self.data().loaded_profile() {
             Some(p) if self.synced => (Some(p.id), Some(p.name.clone())),
@@ -412,7 +425,9 @@ impl Device {
             self.ram = None;
             self.restore();
         }
-        Status { id: self.id.clone(), device: true, synapse, driver_mode: self.data().driver_mode, profile, profile_name, model, verified, analog, error }
+        let depth_shared = !self.depth_exclusive() && self.data().driver_mode;
+        let untrusted = self.data().loaded_profile().is_some_and(|p| p.untrusted);
+        Status { id: self.id.clone(), device: true, synapse, driver_mode: self.data().driver_mode, profile, profile_name, model, verified, analog, error, depth_shared, untrusted }
     }
 
     /// Reads the slots once per connect and loads the profile; returns its Normal press points.
@@ -841,6 +856,39 @@ impl Device {
         self.save()
     }
 
+    /// Settles a profile read from the keyboard: `accept` runs it as read; otherwise its remaps,
+    /// mouse buttons and macros give way to the keys themselves, also in its slot.
+    pub fn trust_profile(&mut self, id: u32, accept: bool) -> Result<(), String> {
+        let missing = format!("no profile {id}");
+        let p = self.data().profile(id).ok_or(missing)?;
+        if !p.untrusted {
+            return Ok(());
+        }
+        // The slot keeps what was read until it is written, so without the keyboard the profile
+        // stays as it is: remaps restrained, flag up.
+        if !accept && p.slot.is_some() && self.connect().is_none() {
+            return Err(self.msg("backend.noKeyboard"));
+        }
+        let p = self.data_mut()?.profiles.iter_mut().find(|p| p.id == id).expect("looked up above");
+        let slot = p.slot;
+        if !accept {
+            p.data = distrust::restrained(&p.data);
+        }
+        self.save()?;
+        if !accept && slot.is_some() {
+            self.write_profile(id)?;
+        }
+        if let Some(p) = self.data_mut()?.profiles.iter_mut().find(|p| p.id == id) {
+            p.untrusted = false;
+        }
+        self.save()?;
+        if self.data().loaded == Some(id) {
+            self.restore();
+        }
+        self.sync_engine();
+        Ok(())
+    }
+
     fn written(&self, results: Vec<(u8, Outcome)>, bindings: Vec<(u8, Outcome)>) -> Written {
         let (unsaved, unsaved_bindings) = self.unsaved();
         Written { results, unsaved, bindings, unsaved_bindings, hypershift: self.hypershift(), scale: self.scale() }
@@ -1011,6 +1059,7 @@ impl Device {
         if let Some(e) = &self.engine {
             e.set_plain(crate::device::plain());
         }
+        self.sync_engine();
     }
 
     /// Brings the engine in line with `set_parked`.
@@ -1044,7 +1093,7 @@ impl Device {
         if self.engine.as_ref().is_some_and(|e| !e.alive()) {
             self.engine = None;
         }
-        if parked() || self.synapse || self.input_blocked() || !self.data().driver_mode || !self.may_write() {
+        if parked() || self.synapse || self.input_blocked() || !self.data().driver_mode || !self.may_write() || !depth_allowed(self.depth_exclusive(), plain()) {
             self.stop_engine();
             return;
         }
@@ -1052,6 +1101,9 @@ impl Device {
         let thresholds = p.data.normal.iter().map(|(&k, r)| (k, r.thr_low)).collect();
         let mut cfg = engine_config(self.scale(), &thresholds, &self.bindings(), &p.data.hypershift, &p.rapid, &p.snap_tap, engine::repeat_timing());
         cfg.macros = self.data().macros.iter().map(|(&id, m)| (id, m.events.clone())).collect();
+        if p.untrusted {
+            distrust::restrain(&mut cfg);
+        }
         let (profile, gamepad) = (p.id, p.gamepad.clone());
         let request = std::mem::take(&mut self.gamepad_requested);
         if let Some(e) = &self.engine {
@@ -1061,7 +1113,9 @@ impl Device {
         let Some(sink) = self.sink.clone() else { return };
         let (t, _) = self.control.as_ref().unwrap();
         // Readers first: if they cannot open, the keyboard never leaves hardware mode.
-        let started = EngineHandle::start(&self.api, self.unit.as_ref().unwrap(), cfg, sink, (profile, gamepad, request), self.gamepad.clone())
+        let depth = self.depth.clone().ok_or_else(|| self.msg("backend.depthUnavailable"));
+        let started = depth
+            .and_then(|depth| EngineHandle::start(&self.api, self.unit.as_ref().unwrap(), depth, cfg, sink, (profile, gamepad, request), self.gamepad.clone()))
             .and_then(|h| control::set_driver_mode(t).map(|()| h).map_err(|e| e.to_string()));
         match started {
             Ok(h) => {
@@ -1080,6 +1134,60 @@ impl Device {
                 self.restore_error = Some(i18n::tf(&self.lang(), "backend.engine", &[("error", &e)]));
                 wake::retry();
             }
+        }
+    }
+
+    /// Whether nobody else can read the depth reports: the device holds them exclusively.
+    fn depth_exclusive(&self) -> bool {
+        self.depth.as_ref().is_some_and(|d| d.share() == hid::Share::Exclusive)
+    }
+
+    /// Holds the depth collection while connected and Synapse is away, which may want it.
+    /// Held shared, it is let go and opened again while no engine reads it, in case whoever
+    /// else had it is gone.
+    fn hold_depth(&mut self) {
+        if self.control.is_none() || self.synapse {
+            self.depth = None;
+            return;
+        }
+        if self.engine.is_some() || self.depth_exclusive() {
+            return;
+        }
+        self.depth = None;
+        let Some(unit) = &self.unit else { return };
+        match engine::open_depth(&self.api, unit) {
+            Ok(d) => self.depth = Some(Arc::new(d)),
+            Err(e) => self.log.note("depth collection", &[], Some(e)),
+        }
+    }
+
+    /// Run often between watcher steps. Where another process may switch the keyboard to
+    /// driver mode and read the depth (this device does not hold it exclusively, or the
+    /// context is privileged), driver mode without our engine goes back to hardware mode at
+    /// once. An engine reading shared depth stops as soon as the watcher sees a privileged
+    /// context.
+    pub fn guard_mode(&mut self) {
+        let Some((t, _)) = &self.control else { return };
+        if self.synapse {
+            return;
+        }
+        if self.engine.is_some() {
+            if !depth_allowed(self.depth_exclusive(), plain()) {
+                self.stop_engine();
+                wake::wake();
+            }
+            return;
+        }
+        if !guard_needed(t.inner().share(), self.depth_exclusive(), privileged()) {
+            return;
+        }
+        if self.poll_mode() == Some(control::MODE_DRIVER) {
+            let Some((t, _)) = &self.control else { return };
+            let back = control::set_hardware_mode(t);
+            self.log.note("driver mode not ours, hardware mode", &[], back.as_ref().err().map(ToString::to_string));
+            self.ram = None;
+            // The next step loads the profile again: the firmware drops it on a mode switch.
+            wake::wake();
         }
     }
 
@@ -1271,6 +1379,25 @@ fn should_release_driver_mode(synapse: bool, mode: Option<u8>, engine: bool) -> 
     !synapse && !engine && mode == Some(control::MODE_DRIVER)
 }
 
+/// Whether the control interface must be opened again after Synapse came or went: Synapse
+/// cannot open one held exclusively, and once it is gone a shared one may become exclusive.
+fn reopen_control(share: hid::Share, synapse: bool) -> bool {
+    (share == hid::Share::Exclusive) == synapse
+}
+
+/// Whether driver mode without our engine must be undone at once: another process can switch
+/// modes through a shared control interface, and then read depth we do not hold exclusively,
+/// or, in a privileged context, anything a mistake would expose.
+fn guard_needed(control: hid::Share, depth_exclusive: bool, privileged: bool) -> bool {
+    control == hid::Share::Shared && (!depth_exclusive || privileged)
+}
+
+/// Depth another process can read alongside is a keylogger in a privileged context, so the
+/// keyboard types there in hardware mode, where it reports no depth.
+fn depth_allowed(exclusive: bool, privileged: bool) -> bool {
+    exclusive || !privileged
+}
+
 fn engine_config(
     scale: &Analog,
     thresholds: &BTreeMap<u8, u8>,
@@ -1321,6 +1448,12 @@ pub(crate) fn set_plain(on: bool) {
     PLAIN.store(on, Ordering::Relaxed);
 }
 
+/// The service's settled view that the context is privileged, without the moments after a
+/// scene change that `plain` adds; those come too often to start and stop engines on.
+fn privileged() -> bool {
+    PLAIN.load(Ordering::Relaxed)
+}
+
 type Guard = Box<dyn Fn() -> bool + Send + Sync>;
 
 static GUARD: std::sync::OnceLock<Guard> = std::sync::OnceLock::new();
@@ -1350,14 +1483,29 @@ fn parked() -> bool {
     PARKED.load(Ordering::Relaxed)
 }
 
+/// How long a dying process waits for its keyboards to go back to hardware mode.
+const RELEASE_WAIT: Duration = Duration::from_secs(2);
+
 /// Last resort when the process is going down: a keyboard left in driver mode types nothing.
+/// On a thread of its own, so a feature request that hangs does not hold the exit up.
 pub fn release_keyboard() {
-    let Ok(api) = HidApi::new() else { return };
-    for unit in hid::units(&api) {
-        if let Ok(t) = hid::open_control(&api, &unit) {
-            let _ = control::set_hardware_mode(&t);
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // An interface this process holds exclusively cannot be opened again; a shared one may
+        // still be, below, if the registry stayed busy.
+        hid::with_open_controls(|t| {
+            let _ = control::set_hardware_mode(t);
+        });
+        if let Ok(api) = HidApi::new() {
+            for unit in hid::units(&api) {
+                if let Ok(t) = hid::open_control(&api, &unit, hid::Share::Shared) {
+                    let _ = control::set_hardware_mode(&t);
+                }
+            }
         }
-    }
+        let _ = done.send(());
+    });
+    let _ = finished.recv_timeout(RELEASE_WAIT);
 }
 
 /// Settings from an older description may name effects that no longer exist.
@@ -1365,9 +1513,11 @@ fn usable(d: &DeviceSpec, look: Option<Look>) -> Option<Look> {
     look.filter(|l| lighting::encode(d, &l.effect).is_ok())
 }
 
-/// A failed snapshot counts as "running": writing while Synapse is alive gets overwritten.
+/// Synapse by its signature, not its name: the service lets go of the keyboard's control
+/// interface for it, and a process that only borrows the name must not get it. A failed
+/// snapshot counts as "running": writing while Synapse is alive gets overwritten.
 pub fn synapse_running() -> bool {
-    crate::sys::process_running("RazerAppEngine.exe").unwrap_or(true)
+    crate::sys::razer_process_running("RazerAppEngine.exe").unwrap_or(true)
 }
 
 /// What `forget` found stale: `saved` when the settings changed, `resync` when the slots must be read again.
@@ -1455,6 +1605,46 @@ mod tests {
         assert_eq!(d.toggle_gamepad().unwrap(), (1, true));
         assert_eq!(d.gamepad_config(), config);
         assert_eq!(settings::lock(&shared).devices["K"].profile(1).unwrap().gamepad, config);
+    }
+
+    #[test]
+    fn a_profile_read_from_the_keyboard_runs_only_once_settled() {
+        const A: u8 = 31;
+        let (fn_id, fn_data) = binding::encode(Action::Key { key: 50, mods: 0x04 }).unwrap();
+        let mut snap = Snapshot::default();
+        snap.normal.insert(A, RawKey { thr_low: 40, thr_high: 0, fn_id, fn_data });
+        let shared: Shared = Default::default();
+        let mut data = DeviceData { pid: 0x0266, loaded: Some(1), ..Default::default() };
+        for id in [1, 2] {
+            data.profiles.push(Profile { id, data: snap.clone(), untrusted: true, ..Default::default() });
+        }
+        settings::lock(&shared).devices.insert("K".into(), data);
+        let mut d = Device::new(shared.clone()).unwrap();
+        d.offline("K");
+
+        d.trust_profile(1, true).unwrap();
+        let accepted = d.data().profile(1).unwrap();
+        assert!(!accepted.untrusted);
+        assert_eq!(accepted.data, snap, "accepted as read");
+
+        d.trust_profile(2, false).unwrap();
+        let reset = d.data().profile(2).unwrap();
+        assert!(!reset.untrusted);
+        assert_eq!(binding::decode(reset.data.normal[&A].fn_id, &reset.data.normal[&A].fn_data), Some(binding::factory(A)));
+        assert_eq!(reset.data.normal[&A].thr_low, 40);
+        assert!(!settings::lock(&shared).devices["K"].profile(2).unwrap().untrusted, "saved");
+    }
+
+    #[test]
+    fn writing_from_the_settings_needs_the_keyboard_when_the_profile_has_a_slot() {
+        let shared: Shared = Default::default();
+        let mut data = DeviceData { pid: 0x0266, loaded: Some(1), ..Default::default() };
+        data.profiles.push(Profile { id: 1, slot: Some(1), untrusted: true, ..Default::default() });
+        settings::lock(&shared).devices.insert("K".into(), data);
+        let mut d = Device::new(shared).unwrap();
+        d.offline("K");
+        assert!(d.trust_profile(1, false).is_err());
+        assert!(d.data().profile(1).unwrap().untrusted, "the slot still holds what was read");
     }
 
     #[test]
@@ -1562,7 +1752,7 @@ mod tests {
     fn writes_skip_the_synapse_check_when_watching_is_off() {
         let settings = Settings { watch_synapse: false, ..Default::default() };
         let api = HidApi::new().unwrap();
-        let mut d = Device { api, control: None, unit: None, id: None, log: Arc::new(Log::default()), synapse: true, backed_up: BTreeSet::new(), shared: Arc::new(Mutex::new(settings)), data: DeviceData::default(), last_spec: None, restore_error: None, engine: None, blocked: false, gamepad_requested: false, gamepad: Arc::new(Mutex::new(crate::gamepad::Runtime::new())), ram: None, startup: None, synced: false, menu: None, sink: None, progress: None, previewed: false, lighting_delegated: false };
+        let mut d = Device { api, control: None, unit: None, id: None, log: Arc::new(Log::default()), synapse: true, backed_up: BTreeSet::new(), shared: Arc::new(Mutex::new(settings)), data: DeviceData::default(), last_spec: None, restore_error: None, engine: None, blocked: false, depth: None, gamepad_requested: false, gamepad: Arc::new(Mutex::new(crate::gamepad::Runtime::new())), ram: None, startup: None, synced: false, menu: None, sink: None, progress: None, previewed: false, lighting_delegated: false };
         assert!(!d.check_synapse());
         assert!(!d.synapse);
     }
@@ -1608,12 +1798,38 @@ mod tests {
     }
 
     #[test]
+    fn shared_depth_keeps_privileged_contexts_in_hardware_mode() {
+        assert!(depth_allowed(true, true));
+        assert!(depth_allowed(true, false));
+        assert!(depth_allowed(false, false), "a normal context still gets driver mode");
+        assert!(!depth_allowed(false, true));
+    }
+
+    #[test]
+    fn synapse_coming_or_going_reopens_the_control_interface_only_when_it_changes_something() {
+        use hid::Share::{Exclusive, Shared};
+        assert!(reopen_control(Exclusive, true), "Synapse cannot open an exclusive interface");
+        assert!(!reopen_control(Shared, true));
+        assert!(reopen_control(Shared, false), "with Synapse gone the interface may become exclusive");
+        assert!(!reopen_control(Exclusive, false));
+    }
+
+    #[test]
     fn firmware_snap_tap_takes_one_pair_under_the_last_rule() {
         let snap = |enabled, keys: &[u8], rule| SnapTap { enabled, groups: vec![SnapGroup { keys: keys.to_vec(), rule }] };
         assert_eq!(firmware_pair(&snap(true, &[31, 33, 32], SnapRule::Last)), Some((31, 33)));
         assert_eq!(firmware_pair(&snap(false, &[31, 33], SnapRule::Last)), None);
         assert_eq!(firmware_pair(&snap(true, &[31, 33], SnapRule::Neutral)), None);
         assert_eq!(firmware_pair(&snap(true, &[31], SnapRule::Last)), None);
+    }
+
+    #[test]
+    fn driver_mode_is_guarded_where_another_process_could_read_the_depth() {
+        use hid::Share::{Exclusive, Shared};
+        assert!(guard_needed(Shared, false, false), "someone else holds the depth");
+        assert!(guard_needed(Shared, true, true), "privileged context");
+        assert!(!guard_needed(Shared, true, false));
+        assert!(!guard_needed(Exclusive, false, true), "nobody else can switch modes");
     }
 
     #[test]

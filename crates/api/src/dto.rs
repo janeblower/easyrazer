@@ -54,6 +54,14 @@ pub struct Status {
     pub analog: Option<AnalogInfo>,
     /// Restoring applied settings after a connect failed; reported once.
     pub error: Option<String>,
+    /// Another program reads the key depth alongside the engine, so it types in hardware mode
+    /// in privileged contexts.
+    #[serde(default)]
+    pub depth_shared: bool,
+    /// The loaded profile was read from the keyboard and not accepted yet: the engine does not
+    /// run its remaps, mouse buttons and macros.
+    #[serde(default)]
+    pub untrusted: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

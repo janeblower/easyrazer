@@ -321,6 +321,10 @@ impl Handler for Service {
         self.backend.free_slot(&id, profile)
     }
 
+    fn trust_profile(&self, _: &Peer, id: String, profile: u32, accept: bool) -> R<ProfilesView> {
+        self.backend.trust_profile(&id, profile, accept)
+    }
+
     fn write_profile(&self, _: &Peer, id: String, profile: u32) -> R<ProfilesView> {
         self.backend.write_profile(&id, profile)
     }

@@ -468,7 +468,7 @@ mod tests {
     }
 
     fn status(device: bool, profile: Option<u32>) -> Status {
-        Status { id: None, device, synapse: false, driver_mode: false, profile, profile_name: None, model: None, verified: true, analog: None, error: None }
+        Status { id: None, device, synapse: false, driver_mode: false, profile, profile_name: None, model: None, verified: true, analog: None, error: None, depth_shared: false, untrusted: false }
     }
 
     #[test]

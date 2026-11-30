@@ -107,6 +107,9 @@ api! {
     high fn set_startup(id: String, profile: u32) -> ProfilesView;
     high fn free_slot(id: String, profile: u32) -> ProfilesView;
     high fn write_profile(id: String, profile: u32) -> ProfilesView;
+    /// A profile read from the keyboard: `accept` runs its remaps and macros as read, otherwise
+    /// they give way to the keys themselves, in the settings and its slot.
+    high fn trust_profile(id: String, profile: u32, accept: bool) -> ProfilesView;
     /// The profile as the text of a profile file; the window writes the file.
     high fn export_profile(id: String, profile: u32) -> String;
     /// Adds the profile in `text`, read by the window from a profile file.
@@ -340,6 +343,11 @@ mod tests {
             write_profile {
                 id: id(),
                 profile: 9,
+            },
+            trust_profile {
+                id: id(),
+                profile: 9,
+                accept: true,
             },
             export_profile {
                 id: id(),

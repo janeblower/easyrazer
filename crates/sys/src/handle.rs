@@ -111,6 +111,11 @@ fn eq_ignore_ascii_case_utf16(name: &[u16], exe: &[u16]) -> bool {
 
 /// Whether a process with this executable name runs.
 pub fn process_running(exe: &str) -> io::Result<bool> {
+    Ok(!snapshot_processes(exe)?.is_empty())
+}
+
+/// IDs of the processes with this executable name.
+pub(super) fn snapshot_processes(exe: &str) -> io::Result<Vec<u32>> {
     // SAFETY: takes values only; the snapshot is closed below.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap == INVALID_HANDLE_VALUE {
@@ -118,12 +123,14 @@ pub fn process_running(exe: &str) -> io::Result<bool> {
     }
     let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
     let exe: Vec<u16> = exe.encode_utf16().collect();
-    let mut found = false;
+    let mut found = Vec::new();
     // SAFETY: `snap` is open; `entry` is writable and its dwSize is set.
     let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
-    while ok != 0 && !found {
+    while ok != 0 {
         let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-        found = eq_ignore_ascii_case_utf16(&entry.szExeFile[..len], &exe);
+        if eq_ignore_ascii_case_utf16(&entry.szExeFile[..len], &exe) {
+            found.push(entry.th32ProcessID);
+        }
         // SAFETY: as for Process32FirstW.
         ok = unsafe { Process32NextW(snap, &mut entry) };
     }

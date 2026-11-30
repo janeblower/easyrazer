@@ -142,6 +142,17 @@ pub fn factory(key: u8) -> Action {
     Action::Key { key, mods: 0 }
 }
 
+/// What `key` may do while its binding is not trusted: type itself, do nothing, or run a media
+/// or keyboard function. Other keys, modifiers, mouse buttons and macros type something that
+/// was never pressed.
+pub fn harmless(key: u8, action: Option<Action>) -> bool {
+    match action {
+        None | Some(Action::Disabled | Action::Media { .. } | Action::System { .. }) => true,
+        Some(Action::Key { key: k, mods }) => k == key && mods == 0,
+        Some(Action::Mouse { .. } | Action::Macro { .. }) => false,
+    }
+}
+
 /// `fnId` and data; `None` for a key without a HID usage.
 pub fn encode(a: Action) -> Option<(u8, Vec<u8>)> {
     Some(match a {
