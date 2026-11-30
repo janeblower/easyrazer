@@ -478,6 +478,9 @@
       "title": "Run “{name}” as read from the keyboard?",
       "text": "Any program on this computer can change what the keyboard stores, so a remap or macro there may type what you never pressed, also in administrator windows. Accept only if you set it up yourself, in EasyRazer or Synapse.",
       "accept": "Accept from keyboard",
+      "list": "Accepting lets these run:",
+      "nothing": "Nothing in it types other than its keys.",
+      "macro": "macro “{name}”, {steps} steps",
       "reset": "Write from settings"
     },
     "new": "New profile",

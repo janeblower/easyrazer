@@ -2,6 +2,7 @@
 
 use easyrazer_api::Api;
 use easyrazer_api::dto::LegacySummary;
+use razer_core::binding::Action;
 use egui::RichText;
 
 use crate::app::App;
@@ -105,7 +106,18 @@ fn ask(app: &mut App, ctx: &egui::Context, d: Dialog) -> Option<Dialog> {
             let name = app.profiles.as_ref().and_then(|v| v.profiles.iter().find(|p| p.id == id)).map_or(String::new(), |p| p.name.clone());
             let title = app.tf("profiles.trust.title", &[("name", &name)]);
             let (text, yes, no) = (t("profiles.trust.text"), t("profiles.trust.accept"), t("profiles.cancel"));
-            match widgets::modal(ctx, "trust", &title, |ui| widgets::para(ui, &text), |ui| no_yes(ui, &yes, &no)) {
+            let lines = accepted(app);
+            let listed = if lines.is_empty() { t("profiles.trust.nothing") } else { t("profiles.trust.list") };
+            let body = |ui: &mut egui::Ui| {
+                widgets::para(ui, &text);
+                widgets::para(ui, &listed);
+                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    for line in &lines {
+                        ui.label(RichText::new(line).color(theme::WARN));
+                    }
+                });
+            };
+            match widgets::modal(ctx, "trust", &title, body, |ui| no_yes(ui, &yes, &no)) {
                 Answer::Open => return Some(Dialog::TrustProfile(id)),
                 Answer::Pick(true) => app.profile_op(move |b, kb| b.trust_profile(kb, id, true)),
                 _ => {}
@@ -179,6 +191,47 @@ fn ask(app: &mut App, ctx: &egui::Context, d: Dialog) -> Option<Dialog> {
         }
     }
     None
+}
+
+/// What accepting the loaded profile lets run: each binding of either layer that types other
+/// than its key, as "key → what".
+fn accepted(app: &App) -> Vec<String> {
+    let layers = [(false, &app.keys.bind_base), (true, &app.keys.hs_bind_base)];
+    let mut lines = Vec::new();
+    for (fn_layer, base) in layers {
+        for view in &app.layout {
+            let key = view.key.key;
+            let action = base.get(&key).copied().flatten();
+            if razer_core::binding::harmless(key, action) {
+                continue;
+            }
+            let from = crate::keys::key_name(app, view);
+            let from = if fn_layer { format!("Fn+{from}") } else { from };
+            if let Some(what) = action.map(|a| what(app, a)) {
+                lines.push(format!("{from} → {what}"));
+            }
+        }
+    }
+    lines
+}
+
+fn what(app: &App, a: Action) -> String {
+    match a {
+        Action::Key { key, mods } => {
+            let names = ["Ctrl", "Shift", "Alt", "Win"];
+            let held = names.iter().enumerate().filter(|&(bit, _)| mods & ((1 << bit) | (1 << (bit + 4))) != 0).map(|(_, n)| format!("{n}+"));
+            let name = app.layout.iter().find(|v| v.key.key == key).map_or(format!("#{key}"), |v| crate::keys::key_name(app, v));
+            held.chain([name]).collect()
+        }
+        Action::Mouse { button } => format!("{}: {}", app.t("bindings.types.mouse"), app.t(&format!("bindings.mouse.{}", tag(&button)))),
+        Action::Macro { id, .. } => {
+            let found = app.macro_state.as_ref().and_then(|m| m.macros.get(&id));
+            let name = found.map_or(format!("#{id}"), |m| m.name.clone());
+            let steps = found.map_or(0, |m| m.events.len()).to_string();
+            app.tf("profiles.trust.macro", &[("name", &name), ("steps", &steps)])
+        }
+        other => format!("{other:?}"),
+    }
 }
 
 /// The primary button says yes; the plain one no.

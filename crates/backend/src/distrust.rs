@@ -4,20 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use razer_core::binding::{self, Action};
+use razer_core::binding::{self, Action, harmless};
 use razer_core::profiles::{RawKey, Snapshot};
 use razer_core::rapid::Config;
-
-/// What a binding read from the flash may do before it is accepted: type its own key, do
-/// nothing, or run a media or keyboard function. Other keys, mouse buttons and macros type
-/// something that was never pressed.
-pub fn harmless(key: u8, action: Option<Action>) -> bool {
-    match action {
-        None | Some(Action::Disabled | Action::Media { .. } | Action::System { .. }) => true,
-        Some(Action::Key { key: k, mods }) => k == key && mods == 0,
-        Some(Action::Mouse { .. } | Action::Macro { .. }) => false,
-    }
-}
 
 /// The engine's config with every binding that is not `harmless` typing its own key instead.
 pub fn restrain(cfg: &mut Config) {
